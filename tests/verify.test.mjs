@@ -325,6 +325,30 @@ test("fails ast-syntax on syntax error in Bundle.js", async (t) => {
   assert.equal(getCheck(res, "ast-syntax").ok, false);
 });
 
+test("bails cleanly on recoverable syntax error in Bundle.js without cascading import/unresolved noise", async (t) => {
+  const fixture = buildValidFixture(t);
+  writeFile(
+    path.join(fixture.moduleDir, "js", "Bundle.js"),
+    [
+      'import { missing } from "./does-not-exist.js";',
+      "return bogusAfterError;",
+      "",
+    ].join("\n"),
+  );
+  await packZip(fixture);
+
+  const res = await verifyBuild(baseOpts(fixture));
+  assert.equal(res.ok, false);
+  assert.equal(res.checks.length, 8);
+  assert.equal(getCheck(res, "ast-syntax").ok, false);
+  assert.equal(getCheck(res, "imports-integrity").ok, false);
+  assert.match(getCheck(res, "imports-integrity").detail, /parse error/i);
+  assert.doesNotMatch(getCheck(res, "imports-integrity").detail, /module not found/i);
+  assert.equal(getCheck(res, "unresolved-diff").ok, false);
+  assert.match(getCheck(res, "unresolved-diff").detail, /parse error/i);
+  assert.doesNotMatch(getCheck(res, "unresolved-diff").detail, /bogusAfterError/);
+});
+
 test("skips optional unresolved-diff and zip-archive checks when omitted", async (t) => {
   const fixture = buildValidFixture(t);
   const res = await verifyBuild({

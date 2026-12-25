@@ -586,6 +586,11 @@ function checkImportsIntegrity({ bundlePath, parseFileCached }) {
     const msg = "js/Bundle.js could not be parsed for import checks";
     return { check: { name, ok: false, detail: msg }, errors: [`[${name}] ${msg}`] };
   }
+  if (bundleMod.parseErrors.length > 0) {
+    const sample = bundleMod.parseErrors.slice(0, 2).join(" | ");
+    const msg = `js/Bundle.js has ${bundleMod.parseErrors.length} parse error(s): ${sample}`;
+    return { check: { name, ok: false, detail: msg }, errors: [`[${name}] ${msg}`] };
+  }
 
   const getStaticExports = createExportCollector(parseFileCached);
   const bundleDir = path.dirname(path.resolve(bundlePath));
@@ -672,6 +677,11 @@ function checkUnresolvedDiff({
   const delivMod = parseFileCached(bundlePath);
   if (!delivMod.exists || !delivMod.ast) {
     const msg = "js/Bundle.js could not be parsed for unresolved diff";
+    return { check: { name, ok: false, detail: msg }, errors: [`[${name}] ${msg}`] };
+  }
+  if (delivMod.parseErrors.length > 0) {
+    const sample = delivMod.parseErrors.slice(0, 2).join(" | ");
+    const msg = `js/Bundle.js has ${delivMod.parseErrors.length} parse error(s): ${sample}`;
     return { check: { name, ok: false, detail: msg }, errors: [`[${name}] ${msg}`] };
   }
 
