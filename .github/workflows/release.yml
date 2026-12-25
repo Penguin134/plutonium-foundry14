@@ -1,0 +1,350 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: "Optional releaseVersion override (defaults to upstream.json)"
+        required: false
+        type: string
+        default: ""
+      track:
+        description: "Optional track override (defaults to upstream.json)"
+        required: false
+        type: choice
+        options:
+          - ""
+          - community
+          - official-port
+        default: ""
+      community_tag:
+        description: "Optional community.tag override"
+        required: false
+        type: string
+        default: ""
+      official_tag:
+        description: "Optional official.tag override"
+        required: false
+        type: string
+        default: ""
+      ref_community_tag:
+        description: "Optional portFallback.referenceCommunityTag override"
+        required: false
+        type: string
+        default: ""
+      ref_official_tag:
+        description: "Optional portFallback.referenceOfficialTag override"
+        required: false
+        type: string
+        default: ""
+      prerelease:
+        description: "Mark the GitHub Release as a prerelease"
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: "Build and verify only (do not commit, tag, or publish)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Resolve and validate release config
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_RELEASE_VERSION: ${{ inputs.release_version }}
+          INPUT_TRACK: ${{ inputs.track }}
+          INPUT_COMMUNITY_TAG: ${{ inputs.community_tag }}
+          INPUT_OFFICIAL_TAG: ${{ inputs.official_tag }}
+          INPUT_REF_COMMUNITY_TAG: ${{ inputs.ref_community_tag }}
+          INPUT_REF_OFFICIAL_TAG: ${{ inputs.ref_official_tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          node --input-type=module <<'EOF'
+          import fs from "node:fs";
+          import {
+            expectedTagForVersion,
+            validateReleaseVersion,
+          } from "./scripts/lib/version.mjs";
+
+          const configPath = "upstream.json";
+          const beforeText = fs.readFileSync(configPath, "utf8");
+          const cfg = JSON.parse(beforeText);
+          const eventName = process.env.EVENT_NAME || "";
+          const refName = process.env.REF_NAME || "";
+
+          let upstreamChanged = false;
+          let isPrerelease = false;
+          let isDryRun = false;
+
+          if (eventName === "push") {
+            const expectedTag = expectedTagForVersion(cfg.releaseVersion);
+            if (refName !== expectedTag) {
+              console.error(
+                `Tag mismatch: pushed tag "${refName}" does not match upstream.json releaseVersion "${cfg.releaseVersion}" (expected "${expectedTag}").`,
+              );
+              process.exit(1);
+            }
+          } else if (eventName === "workflow_dispatch") {
+            isPrerelease = process.env.INPUT_PRERELEASE === "true";
+            isDryRun = process.env.INPUT_DRY_RUN === "true";
+
+            const trimOpt = (key) => (process.env[key] || "").trim();
+            const trackOverride = trimOpt("INPUT_TRACK");
+            const versionOverride = trimOpt("INPUT_RELEASE_VERSION");
+            const communityTagOverride = trimOpt("INPUT_COMMUNITY_TAG");
+            const officialTagOverride = trimOpt("INPUT_OFFICIAL_TAG");
+            const refCommunityTagOverride = trimOpt("INPUT_REF_COMMUNITY_TAG");
+            const refOfficialTagOverride = trimOpt("INPUT_REF_OFFICIAL_TAG");
+
+            if (trackOverride) cfg.track = trackOverride;
+            if (versionOverride) cfg.releaseVersion = versionOverride;
+            if (communityTagOverride) {
+              cfg.community = cfg.community || {};
+              cfg.community.tag = communityTagOverride;
+            }
+            if (officialTagOverride) {
+              cfg.official = cfg.official || {};
+              cfg.official.tag = officialTagOverride;
+            }
+            if (refCommunityTagOverride) {
+              cfg.portFallback = cfg.portFallback || {};
+              cfg.portFallback.referenceCommunityTag = refCommunityTagOverride;
+            }
+            if (refOfficialTagOverride) {
+              cfg.portFallback = cfg.portFallback || {};
+              cfg.portFallback.referenceOfficialTag = refOfficialTagOverride;
+            }
+
+            const afterText = `${JSON.stringify(cfg, null, 2)}\n`;
+            if (afterText !== beforeText) {
+              fs.writeFileSync(configPath, afterText, "utf8");
+              upstreamChanged = true;
+            }
+          } else {
+            console.error(`Unsupported trigger event: "${eventName}"`);
+            process.exit(1);
+          }
+
+          const check = validateReleaseVersion(cfg.releaseVersion, cfg.track);
+          if (!check.ok) {
+            console.error(check.error);
+            process.exit(1);
+          }
+
+          const releaseTag = expectedTagForVersion(cfg.releaseVersion);
+          const outputs = {
+            release_version: cfg.releaseVersion,
+            release_tag: releaseTag,
+            track: cfg.track,
+            repo: cfg.repo,
+            upstream_changed: String(upstreamChanged),
+            is_prerelease: String(isPrerelease),
+            is_dry_run: String(isDryRun),
+          };
+
+          const outputFile = process.env.GITHUB_OUTPUT;
+          if (!outputFile) {
+            console.error("GITHUB_OUTPUT is not set.");
+            process.exit(1);
+          }
+          const lines = Object.entries(outputs).map(([k, v]) => `${k}=${v}`);
+          fs.appendFileSync(outputFile, `${lines.join("\n")}\n`, "utf8");
+
+          console.log(
+            `Resolved release: ${releaseTag} (track=${cfg.track}, upstreamChanged=${upstreamChanged}, prerelease=${isPrerelease}, dryRun=${isDryRun})`,
+          );
+          EOF
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build and verify release artifacts
+        run: node scripts/build.mjs
+
+      - name: Generate release notes
+        env:
+          RELEASE_TAG: ${{ steps.resolve.outputs.release_tag }}
+          IS_DRY_RUN: ${{ steps.resolve.outputs.is_dry_run }}
+        run: |
+          node --input-type=module <<'EOF'
+          import fs from "node:fs";
+
+          const cfg = JSON.parse(fs.readFileSync("upstream.json", "utf8"));
+          const patchReport = JSON.parse(
+            fs.readFileSync("dist/patch-report.json", "utf8"),
+          );
+          const portReportPath = "dist/port-report.json";
+          const portReport = fs.existsSync(portReportPath)
+            ? JSON.parse(fs.readFileSync(portReportPath, "utf8"))
+            : null;
+
+          const manifestUrl = `https://github.com/${cfg.repo}/releases/latest/download/module.json`;
+          const releaseTag = process.env.RELEASE_TAG || `v${cfg.releaseVersion}`;
+          const lines = [
+            `## Plutonium CN ${releaseTag}`,
+            "",
+            `- **Foundry VTT Manifest URL:** ${manifestUrl}`,
+            `- **Track:** \`${cfg.track}\``,
+          ];
+
+          if (cfg.track === "official-port") {
+            lines.push(
+              `- **Official Upstream:** \`${cfg.official?.repo}@${cfg.official?.tag}\``,
+              `- **Port Reference Community:** \`${cfg.community?.repo}@${cfg.portFallback?.referenceCommunityTag}\``,
+              `- **Port Reference Official:** \`${cfg.official?.repo}@${cfg.portFallback?.referenceOfficialTag}\``,
+              `- **5etools CN Mirror:** \`${cfg.portFallback?.mirrorRepo}@${cfg.portFallback?.mirrorRef}\``,
+            );
+          } else {
+            lines.push(
+              `- **Community Upstream:** \`${cfg.community?.repo}@${cfg.community?.tag}\``,
+              `- **Official Sync Upstream:** \`${cfg.official?.repo}@${cfg.official?.tag}\``,
+            );
+          }
+
+          lines.push("", "### Patch Summary");
+          for (const patch of patchReport.patches || []) {
+            lines.push(`- \`[${patch.status}]\` **${patch.id}**: ${patch.detail}`);
+          }
+
+          if (portReport) {
+            const autoImports = Array.isArray(portReport.autoAugmentedImports)
+              ? portReport.autoAugmentedImports
+              : [];
+            lines.push(
+              "",
+              "### Official-Port Report",
+              `- Externalized spans matched: \`${portReport.externalizedSpansMatched}/${portReport.externalizedSpansTotal}\``,
+              `- Suffixed symbol rewrites applied: \`${portReport.suffixedRewritesApplied}\``,
+              `- Inserted CN helper blocks applied: \`${portReport.insertedBlocksApplied}\``,
+              `- CJK replacement blocks applied: \`${portReport.cjkBlocksApplied ?? 0}\``,
+              `- Line translations applied: \`${portReport.lineTranslationsApplied}\``,
+              `- Code changes applied: \`${portReport.codeChangesApplied}\``,
+              `- AST string-literal fallbacks applied: \`${portReport.stringFallbackApplied}\``,
+              `- Auto-augmented imports: \`${autoImports.length}\`${autoImports.length > 0 ? ` (${autoImports.map((s) => `\`${s}\``).join(", ")})` : ""}`,
+              `- Regenerated search-index entries: \`${portReport.searchIndexEntries ?? "skipped"}\``,
+            );
+          }
+
+          lines.push(
+            "",
+            "### Assets",
+            "- `plutonium-cn.zip`",
+            "- `module.json`",
+            "- `module-foundry14.json`",
+            "",
+          );
+
+          const notes = lines.join("\n");
+          fs.mkdirSync("dist", { recursive: true });
+          fs.writeFileSync("dist/release-notes.md", notes, "utf8");
+
+          if (process.env.GITHUB_STEP_SUMMARY) {
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${notes}\n`, "utf8");
+          }
+          if (process.env.IS_DRY_RUN === "true") {
+            console.log("=== DRY RUN RELEASE NOTES ===");
+            console.log(notes);
+          }
+          EOF
+
+      - name: Dry-run summary
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run == true
+        env:
+          RELEASE_TAG: ${{ steps.resolve.outputs.release_tag }}
+          TRACK: ${{ steps.resolve.outputs.track }}
+          UPSTREAM_CHANGED: ${{ steps.resolve.outputs.upstream_changed }}
+        run: |
+          echo "Dry run succeeded for ${RELEASE_TAG} (track=${TRACK}, upstreamChanged=${UPSTREAM_CHANGED})."
+          echo "Skipped git commit, git tag, and GitHub Release publication."
+          ls -lh dist/plutonium-cn.zip dist/module.json dist/module-foundry14.json dist/release-notes.md
+
+      - name: Commit and push updated upstream.json to main
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run != true && steps.resolve.outputs.upstream_changed == 'true'
+        env:
+          RELEASE_VERSION: ${{ steps.resolve.outputs.release_version }}
+          TARGET_REF: ${{ github.ref }}
+        run: |
+          if [ "${TARGET_REF}" != "refs/heads/main" ]; then
+            echo "Refusing to commit updated upstream.json from non-main ref \"${TARGET_REF}\". Re-run on main or use dry_run=true." >&2
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add upstream.json
+          git commit -m "chore(release): bump upstream.json to ${RELEASE_VERSION} [skip ci]"
+          git push origin HEAD:main
+
+      - name: Ensure release tag exists on target commit
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run != true
+        env:
+          RELEASE_TAG: ${{ steps.resolve.outputs.release_tag }}
+        run: |
+          TARGET_SHA="$(git rev-parse HEAD)"
+          REMOTE_LINES="$(git ls-remote --tags origin "refs/tags/${RELEASE_TAG}" "refs/tags/${RELEASE_TAG}^{}")"
+          if [ -n "${REMOTE_LINES}" ]; then
+            REMOTE_SHA="$(printf '%s\n' "${REMOTE_LINES}" | awk '/\^\{\}$/ { sha=$1 } !/\^\{\}$/ && !sha { sha=$1 } END { print sha }')"
+            if [ "${REMOTE_SHA}" != "${TARGET_SHA}" ]; then
+              echo "Tag ${RELEASE_TAG} already exists on origin pointing to ${REMOTE_SHA}, expected ${TARGET_SHA}." >&2
+              exit 1
+            fi
+            echo "Remote tag ${RELEASE_TAG} already points to ${TARGET_SHA}."
+          else
+            if git rev-parse -q --verify "refs/tags/${RELEASE_TAG}" >/dev/null; then
+              LOCAL_SHA="$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")"
+              if [ "${LOCAL_SHA}" != "${TARGET_SHA}" ]; then
+                echo "Local tag ${RELEASE_TAG} points to ${LOCAL_SHA}, expected ${TARGET_SHA}." >&2
+                exit 1
+              fi
+            else
+              git tag -a "${RELEASE_TAG}" -m "Release ${RELEASE_TAG}"
+            fi
+            git push origin "refs/tags/${RELEASE_TAG}"
+          fi
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run != true)
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          tag_name: ${{ steps.resolve.outputs.release_tag }}
+          name: ${{ steps.resolve.outputs.release_tag }}
+          body_path: dist/release-notes.md
+          prerelease: ${{ steps.resolve.outputs.is_prerelease == 'true' }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/plutonium-cn.zip
+            dist/module.json
+            dist/module-foundry14.json
