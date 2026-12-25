@@ -1,0 +1,28 @@
+{
+  "repo": "Penguin134/plutonium-foundry14",
+  "releaseVersion": "2.20.7.cn.1.1",
+  "track": "community",
+  "community": {
+    "repo": "5eTools-Plutonium-CN/Plutonium-CN-Next",
+    "tag": "2.20.7.cn.1",
+    "asset": "plutonium-cn.zip"
+  },
+  "official": {
+    "repo": "TheGiddyLimit/plutonium-next",
+    "tag": "v2.20.7",
+    "asset": "plutonium-foundry14.zip",
+    "manifestAsset": "module-foundry14.json"
+  },
+  "syncFromOfficial": {
+    "css": true,
+    "compatibility": true,
+    "systems": true
+  },
+  "portFallback": {
+    "referenceCommunityTag": "2.20.7.cn.1",
+    "referenceOfficialTag": "v2.20.7",
+    "mirrorRepo": "tjliqy/5etools-cn",
+    "mirrorRef": "cn2.0",
+    "regenerateSearchIndex": true
+  }
+}

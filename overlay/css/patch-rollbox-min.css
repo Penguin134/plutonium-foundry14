@@ -1,0 +1,47 @@
+/* ---------------------------------------------------------------------------
+ * patch-rollbox-min.css — 补齐 Plutonium 上游缺失的「骰子盒最小化按钮」定位规则
+ *
+ * 现象：右侧边栏整体左移，屏幕最右边留下一条约 31px 宽的空白长条。
+ *
+ * 成因（上游代码缺陷，并非本移植引入；官方 2.15.6 / 官方 2.19.6 / 社区 2.15.6
+ * 三个包行为完全一致）：
+ *   js/5et/render-dice.js  创建 <button class="rollbox-min"> 并直接 append 到 <body>
+ *                          （对应官方 2.19.6 js/Bundle.js:39840 / :39898）
+ *   js/5et/styleswitch.js  给 <html> 加 ve-rollbox-mode--default / --right / --left
+ *   但是四个包的 css/ 里从未定义 .rollbox-min 或 .ve-rollbox-mode--* 的任何规则
+ *   （逐文件子串计数：rollbox 命中 0），所以该按钮一直保持 position:static，
+ *   作为 <body> 的普通子元素参与文档流。
+ *
+ * 在原生 Foundry 布局下（body 为块级容器、height:100vh、overflow:hidden）它会掉到
+ * 视口下方被裁掉，因此不易被察觉；一旦有其它模组把 body 变成
+ * display:flex + flex-direction:row，它就会占掉一整列（实测其 width ≈ 31.3333px），
+ * 把同为 body 子元素的 #interface 挤窄同样的宽度，而 #ui-right 是 #interface 内
+ * right:0 —— 于是整个右侧 UI 左移 31.33px，右边露出 body 背景。
+ *
+ * 处理：接回上游本意（默认/左侧 → 左下角，右侧模式 → 右下角），
+ *       用 position:fixed 让它脱离文档流，不再参与 body 的 flex 尺寸计算。
+ *
+ * 注意：本文件刻意不使用 @layer。未分层（unlayered）声明优先于任何 @layer 规则，
+ *       这样才能稳定压制第三方模组投进 @layer modules 的同类声明。
+ * ------------------------------------------------------------------------- */
+
+body > button.rollbox-min {
+	position: fixed !important;
+	bottom: 0;
+	left: 0;
+	z-index: 60;
+	width: auto;
+	min-width: 0;
+	height: auto;
+	margin: 0;
+	padding: 3px 10px;
+	border-radius: 6px 6px 0 0;
+	line-height: 1;
+	flex: none;
+}
+
+/* 「右侧」模式：钉到右下角（对应 StyleSwitcher._STYLE_ROLLBOX_RIGHT） */
+html.ve-rollbox-mode--right body > button.rollbox-min {
+	left: auto;
+	right: 0;
+}
