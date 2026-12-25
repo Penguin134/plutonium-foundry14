@@ -151,3 +151,71 @@ test("installLocal creates missing target dir and preserves nested storage files
     "2",
   );
 });
+
+test("installLocal cleans up stageDir and preserves target and storage on rename failure", async (t) => {
+  const realRenameSync = fs.renameSync;
+
+  for (const failOnCall of [1, 2]) {
+    const rootDir = makeTempDir(t);
+    const targetDir = path.join(rootDir, "foundry", "Data", "modules", "plutonium-cn");
+    const parentDir = path.dirname(targetDir);
+
+    writeFile(path.join(targetDir, "existing.js"), "// keep me\n");
+    writeFile(path.join(targetDir, "storage", "user-data.json"), '{"keep":true}');
+
+    const distModuleDir = createDistModule(
+      rootDir,
+      { id: "plutonium-cn", version: "2.20.7.cn.1.1" },
+      { "css/patch-rollbox-min.css": ".rollbox-min { right: 31px; }\n" },
+    );
+
+    let renameCount = 0;
+    const mock = t.mock.method(fs, "renameSync", (src, dest) => {
+      renameCount += 1;
+      if (renameCount === failOnCall) {
+        const err = new Error(`EPERM: simulated lock on call ${failOnCall}`);
+        err.code = "EPERM";
+        throw err;
+      }
+      return realRenameSync(src, dest);
+    });
+
+    try {
+      await assert.rejects(
+        () => installLocal({ distModuleDir, targetDir }),
+        new RegExp(`Local install failed: EPERM: simulated lock on call ${failOnCall}`),
+      );
+    } finally {
+      mock.mock.restore();
+    }
+
+    const siblings = fs.readdirSync(parentDir);
+    assert.deepEqual(
+      siblings.filter((name) => name.startsWith(".plutonium-cn-stage-")),
+      [],
+      `Expected no leftover stage dir for failOnCall=${failOnCall}`,
+    );
+    assert.deepEqual(
+      siblings.filter((name) => name.startsWith(".plutonium-cn-old-")),
+      [],
+      `Expected no leftover old target dir for failOnCall=${failOnCall}`,
+    );
+    assert.equal(
+      siblings.filter((name) => name.startsWith(".plutonium-cn-storage-backup-")).length,
+      1,
+      `Expected storage backup preserved for failOnCall=${failOnCall}`,
+    );
+    assert.equal(
+      fs.readFileSync(path.join(targetDir, "existing.js"), "utf8"),
+      "// keep me\n",
+    );
+    assert.equal(
+      fs.readFileSync(path.join(targetDir, "storage", "user-data.json"), "utf8"),
+      '{"keep":true}',
+    );
+    assert.equal(
+      fs.existsSync(path.join(targetDir, "css", "patch-rollbox-min.css")),
+      false,
+    );
+  }
+});

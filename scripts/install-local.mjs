@@ -135,12 +135,23 @@ export async function installLocal({ distModuleDir, targetDir }) {
         // Keep oldTargetDir path visible in error message for manual recovery.
       }
     }
+    if (!swapped && stageDir && fs.existsSync(stageDir)) {
+      try {
+        fs.rmSync(stageDir, { recursive: true, force: true });
+        stageDir = null;
+      } catch {
+        // Keep stageDir path visible in error message for manual cleanup.
+      }
+    }
     const recoveryNotes = [];
     if (backupDir) {
       recoveryNotes.push(`storage backup preserved at "${backupDir}"`);
     }
     if (oldTargetDir && fs.existsSync(oldTargetDir)) {
       recoveryNotes.push(`previous target preserved at "${oldTargetDir}"`);
+    }
+    if (!swapped && stageDir && fs.existsSync(stageDir)) {
+      recoveryNotes.push(`staging dir could not be removed at "${stageDir}"`);
     }
     const suffix = recoveryNotes.length > 0 ? ` (${recoveryNotes.join("; ")})` : "";
     const msg = err instanceof Error ? err.message : String(err);
