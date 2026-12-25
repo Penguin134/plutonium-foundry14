@@ -279,12 +279,34 @@ function resolveMostFrequent(multiMap, countsMap) {
   return out;
 }
 
+const IMPORT_ATTR_TAIL = "(?:\\s+(?:with|assert)\\s*\\{[^}]*\\})?";
+const SIDE_EFFECT_IMPORT_COMPLETE_RE = new RegExp(
+  `^\\s*import\\s+["'][^"']+["']${IMPORT_ATTR_TAIL}\\s*;?\\s*$`,
+);
+const FROM_IMPORT_COMPLETE_RE = new RegExp(
+  `\\bfrom\\s+["'][^"']+["']${IMPORT_ATTR_TAIL}\\s*;?\\s*$`,
+);
+const CSS_CLASS_LIST_RE =
+  /^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)+(?:\s+[a-z][a-z0-9]*(?:[-_][a-z0-9]+)+)*$/;
+const TITLE_WORD_RE = /^[A-Z][a-z]{3,}$/;
+
 function isTranslatableLiteralKey(value) {
   if (typeof value !== "string") return false;
   const trimmed = value.trim();
-  if (trimmed.length < 2) return false;
-  if (trimmed.startsWith("./") || trimmed.startsWith("../")) return false;
+  if (trimmed.length < 4) return false;
+  if (
+    trimmed.startsWith("./") ||
+    trimmed.startsWith("../") ||
+    trimmed.startsWith("//")
+  ) {
+    return false;
+  }
   if (/^https?:\/\//i.test(trimmed)) return false;
+  if (!/[A-Za-z]/.test(trimmed)) return false;
+  if (!/\s/.test(trimmed)) {
+    return TITLE_WORD_RE.test(trimmed);
+  }
+  if (CSS_CLASS_LIST_RE.test(trimmed)) return false;
   return true;
 }
 
@@ -740,6 +762,45 @@ export function parseTopLevelSymbols(lines) {
   }
 }
 
+function stripTrailingLineComment(line) {
+  let i = 0;
+  while (i < line.length) {
+    const ch = line[i];
+    if (ch === "/" && line[i + 1] === "/") {
+      return line.slice(0, i).trimEnd();
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const q = ch;
+      i += 1;
+      while (i < line.length) {
+        if (line[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (line[i] === q) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    i += 1;
+  }
+  return line;
+}
+
+function isImportStatementComplete(text) {
+  const withoutLineComments = text
+    .split("\n")
+    .map(stripTrailingLineComment)
+    .join("\n");
+  return (
+    SIDE_EFFECT_IMPORT_COMPLETE_RE.test(withoutLineComments) ||
+    FROM_IMPORT_COMPLETE_RE.test(withoutLineComments)
+  );
+}
+
 function extractImportStatements(lines, startOffset) {
   const imports = [];
   const importLineIndices = [];
@@ -755,17 +816,13 @@ function extractImportStatements(lines, startOffset) {
     let stmt = trimmed;
     importLineIndices.push(startOffset + i);
 
-    const isComplete = (text) =>
-      /^\s*import\s+["'][^"']+["']\s*;?\s*$/.test(text) ||
-      /\bfrom\s+["'][^"']+["']\s*;?\s*$/.test(text);
-
-    while (!isComplete(stmt) && i + 1 < lines.length) {
+    while (!isImportStatementComplete(stmt) && i + 1 < lines.length) {
       i += 1;
       stmt = `${stmt}\n${lines[i].trim()}`;
       importLineIndices.push(startOffset + i);
     }
 
-    if (isComplete(stmt)) {
+    if (isImportStatementComplete(stmt)) {
       imports.push(stmt);
     } else {
       importLineIndices.length -= i - startLine + 1;

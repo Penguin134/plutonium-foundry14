@@ -58,7 +58,35 @@ const UNTRANSLATABLE_CALL_NAMES = new Set([
   "createElement",
   "closest",
   "matches",
+  "get",
+  "set",
+  "has",
+  "delete",
+  "includes",
+  "startsWith",
+  "endsWith",
+  "indexOf",
+  "lastIndexOf",
+  "split",
+  "replace",
+  "replaceAll",
+  "match",
+  "matchAll",
+  "getFlag",
+  "setFlag",
+  "unsetFlag",
+  "on",
+  "once",
+  "off",
+  "call",
+  "callAll",
+  "register",
+  "registerMenu",
 ]);
+
+const LOCAL_DECL_LINE_RE =
+  /^(?:export\s+)?(?:default\s+)?(?:async\s+function\*?|function\*?|class|const|let|var)\s+([A-Za-z_$][\w$]*)\b/;
+const LOCAL_DUPLICATE_WINDOW = 20;
 
 function resetDir(dirPath) {
   fs.rmSync(dirPath, { recursive: true, force: true });
@@ -421,6 +449,9 @@ function applyStringFallbackAst(source, stringDict) {
         return;
       }
       if (parent.type === "MemberExpression" && key === "property") {
+        return;
+      }
+      if (parent.type === "BinaryExpression") {
         return;
       }
       if (parent.type === "SwitchCase" && key === "test") {
@@ -1139,10 +1170,8 @@ export async function portOfficial({
   let externalizedSpansMatched = 0;
 
   for (const span of activeSpans) {
-    const { newLo, newHi, approxStart, approxEnd } = projection.projectRange(
-      span.refStart,
-      span.refEnd,
-    );
+    const { refLo, refHi, newLo, newHi, approxStart, approxEnd } =
+      projection.projectRange(span.refStart, span.refEnd);
     const pad = 50;
     const searchLo = Math.max(0, newLo - pad);
     const searchHi = Math.min(newOffLines.length, newHi + pad);
@@ -1163,13 +1192,17 @@ export async function portOfficial({
         approxStart,
       );
     }
+    // Fall back to exact abutting LIS anchor when the span's opening line changed (e.g. Foo$1 -> Foo$2).
+    if (startIdx === -1 && refLo === span.refStart - 1 && newHi > newLo) {
+      startIdx = newLo;
+    }
 
     let endIdx = -1;
     if (startIdx !== -1) {
       endIdx = findSequenceEnd(
         newOffLines,
         span.endAnchors,
-        startIdx + 1,
+        startIdx,
         newHi,
         approxEnd,
       );
@@ -1177,10 +1210,14 @@ export async function portOfficial({
         endIdx = findSequenceEnd(
           newOffLines,
           span.endAnchors,
-          startIdx + 1,
+          startIdx,
           searchHi,
           approxEnd,
         );
+      }
+      // Fall back to exact abutting trailing LIS anchor when the closing line changed.
+      if (endIdx === -1 && refHi === span.refEnd && newHi > startIdx) {
+        endIdx = newHi;
       }
     }
 
@@ -1230,10 +1267,9 @@ export async function portOfficial({
   const suffixes = new Map();
   const replacedLineRanges = new Set();
 
-  // Build retained-line index for fast unique fallback lookup and declaration check.
+  // Build retained-line index for fast unique fallback lookup.
   const retainedFreq = new Map();
   const retainedFirstIdx = new Map();
-  const retainedDeclNames = new Set();
   for (let i = 0; i < newOffLines.length; i += 1) {
     if (deletedMask[i]) continue;
     const trimmed = newOffLines[i].trim();
@@ -1241,21 +1277,16 @@ export async function portOfficial({
       retainedFreq.set(trimmed, (retainedFreq.get(trimmed) ?? 0) + 1);
       if (!retainedFirstIdx.has(trimmed)) retainedFirstIdx.set(trimmed, i);
     }
-    const declMatch = trimmed.match(
-      /^(?:export\s+)?(?:default\s+)?(?:async\s+function\*?|function\*?|class|const|let|var)\s+([A-Za-z_$][\w$]*)\b/,
-    );
-    if (declMatch) retainedDeclNames.add(declMatch[1]);
   }
 
   // Apply CN-only inserted helper blocks projected onto newOfficial.
   let insertedBlocksApplied = 0;
   for (const block of insertedBlocks) {
-    if (block.declaredNames.every((n) => retainedDeclNames.has(n))) continue;
-
+    const replaceLen = block.replaceLines?.length ?? 0;
     const approx = projection.projectLine(block.refLine);
     const { newLo, newHi } = projection.projectRange(
       block.refLine,
-      block.refLine + (block.replaceLines?.length ?? 0),
+      block.refLine + replaceLen,
     );
     const winLo = Math.max(0, Math.min(newLo, approx - 40));
     const winHi = Math.min(newOffLines.length, Math.max(newHi, approx + 40));
@@ -1265,9 +1296,31 @@ export async function portOfficial({
     let bestDist = Infinity;
 
     for (let pos = winLo; pos <= winHi; pos += 1) {
-      if (pos < newOffLines.length && deletedMask[pos]) continue;
+      if (replaceLen > 0) {
+        let matchesReplace = true;
+        for (let k = 0; k < replaceLen; k += 1) {
+          const idx = pos + k;
+          if (
+            idx >= newOffLines.length ||
+            deletedMask[idx] ||
+            newOffLines[idx].trim() !== block.replaceLines[k].trim()
+          ) {
+            matchesReplace = false;
+            break;
+          }
+        }
+        if (!matchesReplace) continue;
+      } else if (pos < newOffLines.length && deletedMask[pos]) {
+        continue;
+      }
+
       const prevIdx = findNearestNonEmptyIndex(newOffLines, pos - 1, -1, deletedMask);
-      const nextIdx = findNearestNonEmptyIndex(newOffLines, pos, 1, deletedMask);
+      const nextIdx = findNearestNonEmptyIndex(
+        newOffLines,
+        pos + replaceLen,
+        1,
+        deletedMask,
+      );
       const prevMatches =
         Boolean(block.anchorBefore) &&
         prevIdx !== -1 &&
@@ -1293,21 +1346,23 @@ export async function portOfficial({
 
     if (chosenPos === -1) continue;
 
-    if (block.replaceLines && block.replaceLines.length > 0) {
-      let matchesReplace = true;
-      for (let k = 0; k < block.replaceLines.length; k += 1) {
-        const idx = chosenPos + k;
-        if (
-          idx >= newOffLines.length ||
-          deletedMask[idx] ||
-          newOffLines[idx].trim() !== block.replaceLines[k].trim()
-        ) {
-          matchesReplace = false;
-          break;
-        }
-      }
-      if (!matchesReplace) continue;
-      for (let k = 0; k < block.replaceLines.length; k += 1) {
+    // Check duplicate declarations strictly within the local neighborhood around chosenPos.
+    const localDecls = new Set();
+    const localLo = Math.max(0, chosenPos - LOCAL_DUPLICATE_WINDOW);
+    const localHi = Math.min(
+      newOffLines.length,
+      chosenPos + replaceLen + LOCAL_DUPLICATE_WINDOW,
+    );
+    for (let i = localLo; i < localHi; i += 1) {
+      if (deletedMask[i]) continue;
+      if (replaceLen > 0 && i >= chosenPos && i < chosenPos + replaceLen) continue;
+      const declMatch = newOffLines[i].trim().match(LOCAL_DECL_LINE_RE);
+      if (declMatch) localDecls.add(declMatch[1]);
+    }
+    if (block.declaredNames.every((n) => localDecls.has(n))) continue;
+
+    if (replaceLen > 0) {
+      for (let k = 0; k < replaceLen; k += 1) {
         replacedLineRanges.add(chosenPos + k);
         modifiedByCodeChange[chosenPos + k] = 1;
       }

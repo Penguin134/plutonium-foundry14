@@ -214,3 +214,62 @@ test("discoverExternalizedSpans finds externalized module spans, imports, symbol
   assert.equal(span.refStart, 2);
   assert.equal(span.refEnd, 8);
 });
+
+test("buildDictionaries filters short 2-char and identifier-like literals from stringDict", () => {
+  const pairs = [
+    { ai: 1, bi: 1, a: 'const a = "ok";', b: 'const a = "好的";' },
+    { ai: 2, bi: 2, a: 'const b = "id";', b: 'const b = "编号";' },
+    { ai: 3, bi: 3, a: 'const c = "on";', b: 'const c = "开启";' },
+    { ai: 4, bi: 4, a: 'const d = "no";', b: 'const d = "关闭";' },
+    { ai: 5, bi: 5, a: 'const e = "px";', b: 'const e = "像素";' },
+    { ai: 6, bi: 6, a: 'const f = "camelCaseKey";', b: 'const f = "驼峰键名";' },
+    { ai: 7, bi: 7, a: 'const g = "ve-flex-v-center btn-xs";', b: 'const g = "样式类";' },
+    { ai: 8, bi: 8, a: 'const h = "Save Changes";', b: 'const h = "保存更改";' },
+  ];
+
+  const { lineDict, stringDict } = buildDictionaries(pairs);
+  // Line-level translations remain available.
+  assert.equal(lineDict.get('const a = "ok";'), 'const a = "好的";');
+  // Unsafe short/identifier/CSS tokens are excluded from string fallback.
+  for (const blocked of ["ok", "id", "on", "no", "px", "camelCaseKey", "ve-flex-v-center btn-xs"]) {
+    assert.equal(stringDict.has(blocked), false, `expected "${blocked}" to be excluded from stringDict`);
+  }
+  assert.equal(stringDict.get("Save Changes"), "保存更改");
+});
+
+test("discoverExternalizedSpans accepts imports with trailing inline comments and import attributes", () => {
+  const refOfficial = [
+    "// === header anchor comment-import unique ===",
+    "const headerAnchorCommentImport = 'header-anchor-comment-import';",
+    "// src/5et/bar.js",
+    "class Bar$1 {}",
+    "// end src/5et/bar.js",
+    "const midAnchorCommentImport = 'mid-anchor-comment-import';",
+    "// src/5et/meta.json",
+    "const meta$1 = {",
+    "  ok: true,",
+    "};",
+    "// end src/5et/meta.json",
+    "const tailAnchorCommentImport = 'tail-anchor-comment-import';",
+    "export const out = [new Bar$1(), meta$1];",
+  ];
+  const refCn = [
+    "// === header anchor comment-import unique ===",
+    "const headerAnchorCommentImport = 'header-anchor-comment-import';",
+    'import {Bar} from "./5et/bar.js"; // externalized',
+    "const midAnchorCommentImport = 'mid-anchor-comment-import';",
+    'import meta from "./5et/meta.json" with { type: "json" }; // json attr',
+    "const tailAnchorCommentImport = 'tail-anchor-comment-import';",
+    "export const out = [new Bar(), meta];",
+  ];
+
+  const alignment = alignLines(refOfficial, refCn);
+  const spans = discoverExternalizedSpans(refOfficial, refCn, alignment);
+  assert.equal(spans.length, 2);
+  assert.deepEqual(spans[0].imports, ['import {Bar} from "./5et/bar.js"; // externalized']);
+  assert.deepEqual(spans[0].declaredSymbols, ["Bar"]);
+  assert.deepEqual(spans[0].suffixedRewrites, [{ from: "Bar$1", to: "Bar" }]);
+  assert.deepEqual(spans[1].imports, ['import meta from "./5et/meta.json" with { type: "json" }; // json attr']);
+  assert.deepEqual(spans[1].declaredSymbols, ["meta"]);
+  assert.deepEqual(spans[1].suffixedRewrites, [{ from: "meta$1", to: "meta" }]);
+});
