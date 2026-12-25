@@ -924,19 +924,92 @@ function mergeModuleManifest(refCnManifestPath, officialManifestPath, destPath) 
   fs.writeFileSync(destPath, `${JSON.stringify(manifest, null, "\t")}\n`, "utf8");
 }
 
+function readJsonObjectSafe(filePath) {
+  if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function isMirrorStrictlyNewer(mirrorDir, refCnDir) {
+  if (!mirrorDir) return false;
+  const mirrorBestiary = readJsonObjectSafe(
+    path.join(mirrorDir, "data", "bestiary", "index.json"),
+  );
+  const refCnBestiary = readJsonObjectSafe(
+    path.join(refCnDir, "data", "bestiary", "index.json"),
+  );
+  if (mirrorBestiary && refCnBestiary) {
+    return Object.keys(mirrorBestiary).length > Object.keys(refCnBestiary).length;
+  }
+  const mirrorDataCount = listFilesRecursive(path.join(mirrorDir, "data")).length;
+  const refCnDataCount = listFilesRecursive(path.join(refCnDir, "data")).length;
+  return mirrorDataCount > refCnDataCount;
+}
+
+function mergeOfficialDataIndexes(officialDir, outDir) {
+  const officialDataDir = path.join(officialDir, "data");
+  const outDataDir = path.join(outDir, "data");
+  if (!fs.existsSync(officialDataDir) || !fs.existsSync(outDataDir)) return;
+
+  for (const rel of listFilesRecursive(officialDataDir)) {
+    if (path.basename(rel) !== "index.json") continue;
+    const officialIndex = readJsonObjectSafe(path.join(officialDataDir, rel));
+    if (!officialIndex) continue;
+
+    const outIndexPath = path.join(outDataDir, rel);
+    const currentIndex = readJsonObjectSafe(outIndexPath);
+    if (!currentIndex) continue;
+
+    const merged = { ...officialIndex };
+    const indexDir = path.dirname(outIndexPath);
+    for (const [key, val] of Object.entries(currentIndex)) {
+      if (typeof val === "string") {
+        const targetPath = path.join(indexDir, val);
+        if (!fs.existsSync(targetPath)) continue;
+      }
+      merged[key] = val;
+    }
+
+    const prevKeys = Object.keys(currentIndex);
+    const mergedKeys = Object.keys(merged);
+    const changed =
+      prevKeys.length !== mergedKeys.length ||
+      mergedKeys.some((k) => currentIndex[k] !== merged[k]);
+    if (changed) {
+      fs.writeFileSync(
+        outIndexPath,
+        `${JSON.stringify(merged, null, "\t")}\n`,
+        "utf8",
+      );
+    }
+  }
+}
+
 function assembleModuleFiles({ officialDir, refCnDir, mirrorDir, outDir }) {
   resetDir(outDir);
   fs.cpSync(officialDir, outDir, { recursive: true, force: true });
 
-  // Copy refCnDir/js/5et/** first, then overlay matching JS files from mirrorDir/js.
+  const mirrorIsNewer = isMirrorStrictlyNewer(mirrorDir, refCnDir);
   const refCn5etDir = path.join(refCnDir, "js", "5et");
   const out5etDir = path.join(outDir, "js", "5et");
-  if (fs.existsSync(refCn5etDir)) {
-    fs.cpSync(refCn5etDir, out5etDir, { recursive: true, force: true });
-  }
-  if (mirrorDir) {
-    const mirrorJsDir = path.join(mirrorDir, "js");
-    if (fs.existsSync(mirrorJsDir) && fs.existsSync(out5etDir)) {
+  const mirrorJsDir = mirrorDir ? path.join(mirrorDir, "js") : null;
+  const outDataDir = path.join(outDir, "data");
+  const refCnDataDir = path.join(refCnDir, "data");
+  const mirrorDataDir = mirrorDir ? path.join(mirrorDir, "data") : null;
+
+  const applyRefCn5et = () => {
+    if (fs.existsSync(refCn5etDir)) {
+      fs.cpSync(refCn5etDir, out5etDir, { recursive: true, force: true });
+    }
+  };
+  const applyMirrorJs = () => {
+    if (mirrorJsDir && fs.existsSync(mirrorJsDir) && fs.existsSync(out5etDir)) {
       for (const rel of listFilesRecursive(mirrorJsDir)) {
         if (!rel.endsWith(".js") && !rel.endsWith(".mjs")) continue;
         const destPath = path.join(out5etDir, rel);
@@ -945,18 +1018,44 @@ function assembleModuleFiles({ officialDir, refCnDir, mirrorDir, outDir }) {
         }
       }
     }
+  };
+  const applyRefCnData = () => {
+    if (fs.existsSync(refCnDataDir)) {
+      fs.cpSync(refCnDataDir, outDataDir, { recursive: true, force: true });
+    }
+  };
+  const applyMirrorData = () => {
+    if (mirrorDataDir && fs.existsSync(mirrorDataDir)) {
+      fs.cpSync(mirrorDataDir, outDataDir, { recursive: true, force: true });
+    }
+  };
+
+  // Overlay strictly-newer mirror on top of refCn; otherwise keep newer/equal refCn on top.
+  if (mirrorIsNewer) {
+    applyRefCn5et();
+    applyMirrorJs();
+    applyRefCnData();
+    applyMirrorData();
+  } else {
+    applyMirrorJs();
+    applyRefCn5et();
+    applyMirrorData();
+    applyRefCnData();
   }
 
-  // Overlay Chinese data/** from refCnDir then mirrorDir, preserving official-only files.
-  const outDataDir = path.join(outDir, "data");
-  const refCnDataDir = path.join(refCnDir, "data");
-  if (fs.existsSync(refCnDataDir)) {
-    fs.cpSync(refCnDataDir, outDataDir, { recursive: true, force: true });
-  }
-  if (mirrorDir) {
-    const mirrorDataDir = path.join(mirrorDir, "data");
-    if (fs.existsSync(mirrorDataDir)) {
-      fs.cpSync(mirrorDataDir, outDataDir, { recursive: true, force: true });
+  // Ensure older CN/mirror data/**/index.json files never hide brand-new official data files.
+  mergeOfficialDataIndexes(officialDir, outDir);
+
+  // Guard CN render.js token lookup against official-only English entries lacking ENG_name.
+  const outRenderPath = path.join(out5etDir, "render.js");
+  if (fs.existsSync(outRenderPath)) {
+    const renderText = fs.readFileSync(outRenderPath, "utf8");
+    const patchedRender = renderText.replaceAll(
+      "Parser.nameToTokenName(ent.ENG_name,",
+      "Parser.nameToTokenName(ent.ENG_name || ent.name,",
+    );
+    if (patchedRender !== renderText) {
+      fs.writeFileSync(outRenderPath, patchedRender, "utf8");
     }
   }
 
@@ -990,7 +1089,9 @@ function assembleModuleFiles({ officialDir, refCnDir, mirrorDir, outDir }) {
 
 function countSearchIndexEntries(data) {
   if (Array.isArray(data)) return data.length;
-  if (data !== null && typeof data === "object") return Object.keys(data).length;
+  if (data !== null && typeof data === "object") {
+    return Array.isArray(data.x) ? data.x.length : Object.keys(data).length;
+  }
   return 0;
 }
 
@@ -1110,11 +1211,32 @@ export async function regenerateSearchIndexIsolated({ moduleDir, cacheDir }) {
 
     const rawJson = fs.readFileSync(generatedPath, "utf8");
     const parsed = JSON.parse(rawJson);
+    let normalized = false;
+    if (
+      parsed !== null &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      Array.isArray(parsed.x)
+    ) {
+      for (const entry of parsed.x) {
+        if (entry && typeof entry === "object" && typeof entry.m === "string") {
+          const nextM = entry.m.replace(/^\/?img\//, "");
+          if (nextM !== entry.m) {
+            entry.m = nextM;
+            normalized = true;
+          }
+        }
+      }
+    }
     const entryCount = countSearchIndexEntries(parsed);
 
     const outIndexPath = path.join(absModuleDir, "search", "index-foundry.json");
     fs.mkdirSync(path.dirname(outIndexPath), { recursive: true });
-    fs.writeFileSync(outIndexPath, rawJson, "utf8");
+    fs.writeFileSync(
+      outIndexPath,
+      normalized ? JSON.stringify(parsed) : rawJson,
+      "utf8",
+    );
 
     return { ok: entryCount > 0, entryCount };
   } finally {
@@ -1510,8 +1632,9 @@ export async function portOfficial({
 
   for (const ov of overrides.codeChanges) {
     const a = String(ov.a ?? ov.from ?? "").trim();
+    const hasReplacement = ov.b !== undefined || ov.to !== undefined;
     const b = String(ov.b ?? ov.to ?? "").trim();
-    if (!a || b === a) continue;
+    if (!a || !hasReplacement || b === a) continue;
     if (typeof ov.refLine === "number") {
       const approx = projection.projectLine(ov.refLine);
       const lo = Math.max(0, approx - 30);

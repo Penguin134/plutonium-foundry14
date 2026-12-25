@@ -227,11 +227,22 @@ function buildSyntheticPortFixture(t) {
     "export const WEB_ONLY = true;\n",
   );
 
-  // Data files: official-new.json only in officialDir; spells.json updated by refCn then mirror
+  // Data files: official-new.json only in officialDir; mirrorDir is strictly newer (more bestiary sources).
   writeFile(path.join(officialDir, "data", "official-new.json"), '{"en":"new"}\n');
   writeFile(path.join(officialDir, "data", "spells.json"), '{"lang":"en"}\n');
   writeFile(path.join(refCnDir, "data", "spells.json"), '{"lang":"old-cn"}\n');
+  writeFile(
+    path.join(refCnDir, "data", "bestiary", "index.json"),
+    JSON.stringify({ MM: "bestiary-mm.json" }),
+  );
+  writeFile(path.join(refCnDir, "data", "bestiary", "bestiary-mm.json"), "{}");
   writeFile(path.join(mirrorDir, "data", "spells.json"), '{"lang":"mirror-cn"}\n');
+  writeFile(
+    path.join(mirrorDir, "data", "bestiary", "index.json"),
+    JSON.stringify({ MM: "bestiary-mm.json", XMM: "bestiary-xmm.json" }),
+  );
+  writeFile(path.join(mirrorDir, "data", "bestiary", "bestiary-mm.json"), "{}");
+  writeFile(path.join(mirrorDir, "data", "bestiary", "bestiary-xmm.json"), "{}");
 
   // Shared/lang/template/node/package/search metadata
   writeFile(path.join(refCnDir, "lang", "cn.json"), '{"PLU":"中文"}\n');
@@ -798,4 +809,161 @@ test("portOfficial rewrites unbound references to erased destructuring aliases a
   // Unequal-gap CJK replacement block applied verbatim.
   assert.ok(out.includes("<p>感谢使用 Plutonium CN!</p>"));
   assert.ok(out.includes("<p>本地化补充说明。</p>"));
+});
+
+test("portOfficial ignores codeChanges override missing b/to and still honors explicit empty b", async (t) => {
+  const fx = buildSyntheticPortFixture(t);
+  writeFile(
+    fx.overridesPath,
+    JSON.stringify(
+      {
+        spanOverrides: {},
+        codeChanges: [
+          { a: 'const title = "Minimum Role";' },
+          { a: 'const key = ent.name;', b: "" },
+        ],
+        skipImports: [],
+      },
+      null,
+      2,
+    ),
+  );
+
+  await portOfficial({
+    officialDir: fx.officialDir,
+    refOfficialDir: fx.refOfficialDir,
+    refCnDir: fx.refCnDir,
+    mirrorDir: fx.mirrorDir,
+    outDir: fx.outDir,
+    cacheDir: fx.cacheDir,
+    overridesPath: fx.overridesPath,
+    regenerateSearchIndex: false,
+  });
+
+  const portedBundle = fs.readFileSync(path.join(fx.outDir, "js", "Bundle.js"), "utf8");
+  // Missing b/to must NOT erase the line (so normal line translation still runs).
+  assert.ok(portedBundle.includes('const title = "最低权限";'));
+  // Explicit b: "" must still erase the target line.
+  assert.equal(portedBundle.includes("const key = ent.name;"), false);
+  assert.equal(portedBundle.includes("const key = ent.ENG_name;"), false);
+});
+
+test("regenerateSearchIndexIsolated counts object x entries and normalizes /img/ media prefixes", async (t) => {
+  const root = makeTempDir("pf14-search-idx-obj-");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const moduleDir = path.join(root, "out", "plutonium-cn");
+  const cacheDir = path.join(root, "cache");
+  const toolsNm = path.join(cacheDir, "search-index-tools", "node_modules");
+
+  writeFile(path.join(toolsNm, "5etools-utils", "package.json"), "{}");
+  writeFile(path.join(toolsNm, "commander", "package.json"), "{}");
+  writeFile(path.join(moduleDir, "package.json"), JSON.stringify({ name: "test-mod", type: "module" }));
+  writeFile(path.join(moduleDir, "data", "bestiary.json"), "[]");
+  writeFile(
+    path.join(moduleDir, "node", "generate-search-index.js"),
+    [
+      'import fs from "node:fs";',
+      'import path from "node:path";',
+      'fs.mkdirSync("search", { recursive: true });',
+      'const payload = {',
+      '  x: [',
+      '    { n: "Goblin", m: "/img/bestiary/tokens/MM/Goblin.webp" },',
+      '    { n: "Fireball", m: "img/spells/fireball.webp" },',
+      '  ],',
+      '  m: { s: { MM: 0 }, t: { creature: 0 } },',
+      '};',
+      'fs.writeFileSync(path.join("search", "index-foundry.json"), JSON.stringify(payload));',
+      "",
+    ].join("\n"),
+  );
+
+  const res = await regenerateSearchIndexIsolated({ moduleDir, cacheDir });
+  assert.deepEqual(res, { ok: true, entryCount: 2 });
+
+  const parsed = JSON.parse(
+    fs.readFileSync(path.join(moduleDir, "search", "index-foundry.json"), "utf8"),
+  );
+  assert.equal(parsed.x[0].m, "bestiary/tokens/MM/Goblin.webp");
+  assert.equal(parsed.x[1].m, "spells/fireball.webp");
+});
+
+test("portOfficial keeps newer/equal refCn over older mirror and merges official data index.json entries", async (t) => {
+  const root = makeTempDir("pf14-port-mirror-prec-");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const refOfficialDir = path.join(root, "ref-official");
+  const refCnDir = path.join(root, "ref-cn");
+  const officialDir = path.join(root, "new-official");
+  const mirrorDir = path.join(root, "mirror");
+  const outDir = path.join(root, "out", "plutonium-cn");
+  const cacheDir = path.join(root, "cache");
+
+  const minimalBundle = "export const ok = true;\n";
+  writeFile(path.join(refOfficialDir, "js", "Bundle.js"), minimalBundle);
+  writeFile(path.join(refCnDir, "js", "Bundle.js"), minimalBundle);
+  writeFile(path.join(officialDir, "js", "Bundle.js"), minimalBundle);
+  writeFile(path.join(refCnDir, "module.json"), JSON.stringify({ id: "plutonium-cn", version: "2.20.6" }));
+  writeFile(path.join(officialDir, "module.json"), JSON.stringify({ id: "plutonium", version: "2.20.7" }));
+
+  // refCn has 2 bestiary sources; mirror has only 1 (older).
+  writeFile(path.join(officialDir, "js", "5et", "shared.js"), "export const v = 'official';\n");
+  writeFile(path.join(refCnDir, "js", "5et", "shared.js"), "export const v = 'refCn-newer';\n");
+  writeFile(path.join(mirrorDir, "js", "shared.js"), "export const v = 'mirror-older';\n");
+  writeFile(
+    path.join(refCnDir, "js", "5et", "render.js"),
+    "export const tok = (ent) => Parser.nameToTokenName(ent.ENG_name, {isUrlEncode: false});\n",
+  );
+
+  writeFile(
+    path.join(officialDir, "data", "bestiary", "index.json"),
+    JSON.stringify({ MM: "bestiary-mm.json", NEW207: "bestiary-new207.json" }),
+  );
+  writeFile(path.join(officialDir, "data", "bestiary", "bestiary-mm.json"), '{"src":"official"}');
+  writeFile(path.join(officialDir, "data", "bestiary", "bestiary-new207.json"), '{"src":"new207"}');
+
+  writeFile(
+    path.join(refCnDir, "data", "bestiary", "index.json"),
+    JSON.stringify({ MM: "bestiary-mm.json", XMM: "bestiary-xmm.json" }),
+  );
+  writeFile(path.join(refCnDir, "data", "bestiary", "bestiary-mm.json"), '{"src":"refCn"}');
+  writeFile(path.join(refCnDir, "data", "bestiary", "bestiary-xmm.json"), '{"src":"refCn-xmm"}');
+
+  writeFile(
+    path.join(mirrorDir, "data", "bestiary", "index.json"),
+    JSON.stringify({ MM: "bestiary-mm.json" }),
+  );
+  writeFile(path.join(mirrorDir, "data", "bestiary", "bestiary-mm.json"), '{"src":"mirror"}');
+
+  await portOfficial({
+    officialDir,
+    refOfficialDir,
+    refCnDir,
+    mirrorDir,
+    outDir,
+    cacheDir,
+    regenerateSearchIndex: false,
+  });
+
+  // Newer/equal refCn must win over older mirror for both js/5et and data.
+  assert.match(fs.readFileSync(path.join(outDir, "js", "5et", "shared.js"), "utf8"), /refCn-newer/);
+  assert.equal(
+    fs.readFileSync(path.join(outDir, "data", "bestiary", "bestiary-mm.json"), "utf8"),
+    '{"src":"refCn"}',
+  );
+  // Merged data/bestiary/index.json must retain official-only NEW207 plus refCn's XMM.
+  const mergedIndex = JSON.parse(
+    fs.readFileSync(path.join(outDir, "data", "bestiary", "index.json"), "utf8"),
+  );
+  assert.deepEqual(mergedIndex, {
+    MM: "bestiary-mm.json",
+    NEW207: "bestiary-new207.json",
+    XMM: "bestiary-xmm.json",
+  });
+  assert.ok(fs.existsSync(path.join(outDir, "data", "bestiary", "bestiary-new207.json")));
+  assert.ok(
+    fs.readFileSync(path.join(outDir, "js", "5et", "render.js"), "utf8").includes(
+      "Parser.nameToTokenName(ent.ENG_name || ent.name,",
+    ),
+  );
 });
