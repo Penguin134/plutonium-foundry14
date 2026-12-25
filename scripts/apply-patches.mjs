@@ -10,12 +10,103 @@ import {
 const ROLLBOX_STYLE = "./css/patch-rollbox-min.css";
 const MAIN_STYLE = "./css/main.css";
 const PILL_SYMBOL = "PILL_STATE__IGNORE";
+const LOOTGEN_IMG_DECL =
+  'const _IMG = "icons/containers/chest/chest-worn-oak-tan.webp";';
+const MISSING_5ET_IMPORTS = [
+  {
+    symbol: "BrewUtilRegistry",
+    specifier: "./5et/utils-brew/utils-brew-registry.js",
+  },
+  {
+    symbol: "ScaleCreatureDamageExpression",
+    specifier: "./5et/scalecreature/scalecreature-damage-expression.js",
+  },
+  {
+    symbol: "ScaleCreatureUtils",
+    specifier: "./5et/scalecreature/scalecreature-utils.js",
+  },
+];
 
 const FILTER_CONSTANTS_IMPORT_RE =
   /(\bimport\s*\{)([^}]*)(\}\s*from\s*(["'])\.\/5et\/filter\/filter-constants\.js\4[ \t]*;?)/g;
 const IMPORT_STATEMENT_RE =
   /\bimport\s*(?:\{[^}]*\}\s*from\s*|\*\s*as\s*[\w$]+\s+from\s*|[\w$]+(?:\s*,\s*(?:\{[^}]*\}|\*\s*as\s*[\w$]+))?\s+from\s*)?(["'])[^"']+\1[ \t]*;?/g;
 const BARE_HULL_RE = /getSectionTitle_\(船体\)/g;
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isRemoteUrl(value) {
+  return /^https?:\/\//i.test(value) || value.startsWith("//");
+}
+
+function normalizeRelPosixPath(value) {
+  return value.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+}
+
+function isSymbolImported(bundleText, symbolName) {
+  const noComments = stripComments(bundleText);
+  const matches = noComments.matchAll(IMPORT_STATEMENT_RE);
+  for (const match of matches) {
+    const stmt = match[0];
+    const namedMatch = stmt.match(/\bimport\s*(?:[\w$]+\s*,\s*)?\{([^}]*)\}\s*from\b/);
+    if (namedMatch) {
+      const specs = parseImportSpecifiers(namedMatch[1]);
+      for (const spec of specs) {
+        const parts = spec.split(/\s+as\s+/);
+        const localName = (parts[1] ?? parts[0]).trim();
+        if (localName === symbolName) return true;
+      }
+    }
+    const defaultMatch = stmt.match(/\bimport\s+([\w$]+)\s*(?:,\s*(?:\{[^}]*\}|\*\s*as\s*[\w$]+))?\s+from\b/);
+    if (defaultMatch && defaultMatch[1] === symbolName) return true;
+    const nsMatch = stmt.match(/\bimport\s+(?:[\w$]+\s*,\s*)?\*\s*as\s*([\w$]+)\s+from\b/);
+    if (nsMatch && nsMatch[1] === symbolName) return true;
+  }
+  return false;
+}
+
+function isSymbolDeclared(bodyNoComments, symbolName) {
+  const escaped = escapeRegExp(symbolName);
+  const declRe = new RegExp(`\\b(?:class|function|const|let|var)\\s+${escaped}\\b`);
+  return declRe.test(bodyNoComments);
+}
+
+function findImportInsertionIndex(text, eol) {
+  const filterMatches = [...text.matchAll(FILTER_CONSTANTS_IMPORT_RE)];
+  if (filterMatches.length > 0) {
+    const m = filterMatches[0];
+    return m.index + m[0].length;
+  }
+
+  let last5etEnd = -1;
+  for (const match of text.matchAll(IMPORT_STATEMENT_RE)) {
+    const specMatch = match[0].match(/(["'])(\.\/5et\/[^"']+)\1/);
+    if (specMatch) {
+      last5etEnd = match.index + match[0].length;
+    }
+  }
+  if (last5etEnd !== -1) {
+    return last5etEnd;
+  }
+
+  const lines = text.split(eol);
+  let offset = 0;
+  let lastTopImportEnd = -1;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed === "" || trimmed.startsWith("//") || trimmed.startsWith("import ")) {
+      if (trimmed.startsWith("import ")) {
+        lastTopImportEnd = offset + line.length;
+      }
+      offset += line.length + eol.length;
+      continue;
+    }
+    break;
+  }
+  return lastTopImportEnd;
+}
 
 function compareCodeUnits(a, b) {
   if (a < b) return -1;
@@ -55,7 +146,9 @@ function stripComments(text) {
 }
 
 function exportsSymbol(source, symbolName) {
-  const declRe = new RegExp(`\\bexport\\s+(?:const|let|var)\\s+${symbolName}\\b`);
+  const declRe = new RegExp(
+    `\\bexport\\s+(?:async\\s+function|function|class|const|let|var)\\s+${escapeRegExp(symbolName)}\\b`,
+  );
   if (declRe.test(source)) {
     return true;
   }
@@ -280,6 +373,270 @@ function applyPillStateIgnore(moduleDir) {
   };
 }
 
+function applyOfficialPacksSync(moduleDir, officialDir) {
+  if (!officialDir) {
+    return {
+      id: "official-packs-sync",
+      status: "skipped",
+      detail: "officialDir was not provided.",
+    };
+  }
+
+  const manifestPath = path.join(moduleDir, "module.json");
+  if (!fs.existsSync(manifestPath)) {
+    return {
+      id: "official-packs-sync",
+      status: "skipped",
+      detail: "module.json not found.",
+    };
+  }
+
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  if (!Array.isArray(manifest.packs) || manifest.packs.length === 0) {
+    return {
+      id: "official-packs-sync",
+      status: "skipped",
+      detail: "module.json declares no packs.",
+    };
+  }
+
+  const absModuleDir = path.resolve(moduleDir);
+  const absOfficialDir = path.resolve(officialDir);
+  const synced = [];
+  const existing = [];
+  const declaredNormPaths = new Set();
+
+  for (const pack of manifest.packs) {
+    const rawPath = pack?.path;
+    if (typeof rawPath !== "string" || rawPath.length === 0 || isRemoteUrl(rawPath)) {
+      continue;
+    }
+    const normPath = normalizeRelPosixPath(rawPath);
+    declaredNormPaths.add(normPath);
+
+    const destPath = path.resolve(absModuleDir, rawPath);
+    const srcPath = path.resolve(absOfficialDir, rawPath);
+    const relDest = path.relative(absModuleDir, destPath);
+    const relSrc = path.relative(absOfficialDir, srcPath);
+    if (
+      relDest.startsWith("..") ||
+      path.isAbsolute(relDest) ||
+      relSrc.startsWith("..") ||
+      path.isAbsolute(relSrc)
+    ) {
+      throw new Error(`Pack path escapes module directory: "${rawPath}"`);
+    }
+
+    if (fs.existsSync(destPath)) {
+      existing.push(normPath);
+      continue;
+    }
+
+    if (fs.existsSync(srcPath)) {
+      fs.mkdirSync(path.dirname(destPath), { recursive: true });
+      fs.cpSync(srcPath, destPath, { recursive: true, force: true });
+      synced.push(normPath);
+    }
+  }
+
+  let removedLegacyMacrosDb = false;
+  if (
+    synced.includes("packs/macros") &&
+    !declaredNormPaths.has("packs/macros.db")
+  ) {
+    const legacyMacrosDb = path.join(absModuleDir, "packs", "macros.db");
+    if (fs.existsSync(legacyMacrosDb)) {
+      fs.unlinkSync(legacyMacrosDb);
+      removedLegacyMacrosDb = true;
+    }
+  }
+
+  if (synced.length > 0) {
+    const suffix = removedLegacyMacrosDb
+      ? "; removed legacy packs/macros.db."
+      : ".";
+    return {
+      id: "official-packs-sync",
+      status: "applied",
+      detail: `Synced ${synced.join(", ")} from official package${suffix}`,
+    };
+  }
+  if (existing.length > 0) {
+    return {
+      id: "official-packs-sync",
+      status: "already-fixed",
+      detail: `Declared pack path(s) already present: ${existing.join(", ")}.`,
+    };
+  }
+  return {
+    id: "official-packs-sync",
+    status: "skipped",
+    detail: "No missing pack paths were available in officialDir.",
+  };
+}
+
+function applyMissing5etImports(moduleDir) {
+  const bundlePath = path.join(moduleDir, "js", "Bundle.js");
+  if (!fs.existsSync(bundlePath)) {
+    return {
+      id: "missing-5et-imports",
+      status: "skipped",
+      detail: "js/Bundle.js not found.",
+    };
+  }
+
+  let bundleText = fs.readFileSync(bundlePath, "utf8");
+  const eol = bundleText.includes("\r\n") ? "\r\n" : "\n";
+  const jsDir = path.join(moduleDir, "js");
+  const added = [];
+  const alreadyFixed = [];
+  const skipped = [];
+  const newLinesToInsert = [];
+
+  for (const { symbol, specifier } of MISSING_5ET_IMPORTS) {
+    const bodyNoComments = stripComments(
+      bundleText.replace(IMPORT_STATEMENT_RE, ""),
+    );
+    if (
+      isSymbolImported(bundleText, symbol) ||
+      isSymbolDeclared(bodyNoComments, symbol)
+    ) {
+      alreadyFixed.push(symbol);
+      continue;
+    }
+
+    if (!new RegExp(`\\b${escapeRegExp(symbol)}\\b`).test(bodyNoComments)) {
+      skipped.push(symbol);
+      continue;
+    }
+
+    const targetPath = path.resolve(jsDir, specifier);
+    if (
+      !fs.existsSync(targetPath) ||
+      !exportsSymbol(fs.readFileSync(targetPath, "utf8"), symbol)
+    ) {
+      skipped.push(symbol);
+      continue;
+    }
+
+    const specImportRe = new RegExp(
+      `(\\bimport\\s*\\{)([^}]*)(\\}\\s*from\\s*(["'])${escapeRegExp(specifier)}\\4[ \\t]*;?)`,
+      "g",
+    );
+    const existingMatches = [...bundleText.matchAll(specImportRe)];
+    if (existingMatches.length > 0) {
+      const targetMatch = existingMatches[0];
+      const originalInner = targetMatch[2];
+      const specifiers = parseImportSpecifiers(originalInner);
+      specifiers.push(symbol);
+      specifiers.sort((a, b) =>
+        compareCodeUnits(importedNameOf(a), importedNameOf(b)),
+      );
+      const nextInner = formatImportSpecifiers(originalInner, specifiers, eol);
+      const replacement = `${targetMatch[1]}${nextInner}${targetMatch[3]}`;
+      bundleText =
+        bundleText.slice(0, targetMatch.index) +
+        replacement +
+        bundleText.slice(targetMatch.index + targetMatch[0].length);
+    } else {
+      newLinesToInsert.push(`import {${symbol}} from "${specifier}";`);
+    }
+    added.push(symbol);
+  }
+
+  if (newLinesToInsert.length > 0) {
+    const insertIdx = findImportInsertionIndex(bundleText, eol);
+    if (insertIdx === -1) {
+      bundleText = `${newLinesToInsert.join(eol)}${eol}${bundleText}`;
+    } else {
+      bundleText =
+        bundleText.slice(0, insertIdx) +
+        `${eol}${newLinesToInsert.join(eol)}` +
+        bundleText.slice(insertIdx);
+    }
+  }
+
+  if (added.length > 0) {
+    fs.writeFileSync(bundlePath, bundleText, "utf8");
+    return {
+      id: "missing-5et-imports",
+      status: "applied",
+      detail: `Added missing 5et import(s): ${added.join(", ")}.`,
+    };
+  }
+  if (alreadyFixed.length > 0) {
+    return {
+      id: "missing-5et-imports",
+      status: "already-fixed",
+      detail: `Already imported/declared: ${alreadyFixed.join(", ")}.`,
+    };
+  }
+  return {
+    id: "missing-5et-imports",
+    status: "skipped",
+    detail: `No missing 5et imports needed (skipped: ${skipped.join(", ")}).`,
+  };
+}
+
+function applyLootgenDropImg(moduleDir) {
+  const bundlePath = path.join(moduleDir, "js", "Bundle.js");
+  if (!fs.existsSync(bundlePath)) {
+    return {
+      id: "lootgen-drop-img",
+      status: "skipped",
+      detail: "js/Bundle.js not found.",
+    };
+  }
+
+  const bundleText = fs.readFileSync(bundlePath, "utf8");
+  const noComments = stripComments(bundleText);
+  if (/\b(?:const|let|var)\s+_IMG\b/.test(noComments)) {
+    return {
+      id: "lootgen-drop-img",
+      status: "already-fixed",
+      detail: "_IMG is already declared in js/Bundle.js.",
+    };
+  }
+
+  const bodyNoComments = stripComments(
+    bundleText.replace(IMPORT_STATEMENT_RE, ""),
+  );
+  if (!/\b_IMG\b/.test(bodyNoComments)) {
+    return {
+      id: "lootgen-drop-img",
+      status: "skipped",
+      detail: "js/Bundle.js does not reference _IMG.",
+    };
+  }
+
+  const eol = bundleText.includes("\r\n") ? "\r\n" : "\n";
+  const classMatch = bundleText.match(/^class\s+LootGenOutputFvtt\b/m);
+  let updated;
+  if (classMatch && classMatch.index !== undefined) {
+    updated =
+      bundleText.slice(0, classMatch.index) +
+      `${LOOTGEN_IMG_DECL}${eol}${eol}` +
+      bundleText.slice(classMatch.index);
+  } else {
+    const insertIdx = findImportInsertionIndex(bundleText, eol);
+    if (insertIdx === -1) {
+      updated = `${LOOTGEN_IMG_DECL}${eol}${bundleText}`;
+    } else {
+      updated =
+        bundleText.slice(0, insertIdx) +
+        `${eol}${LOOTGEN_IMG_DECL}` +
+        bundleText.slice(insertIdx);
+    }
+  }
+
+  fs.writeFileSync(bundlePath, updated, "utf8");
+  return {
+    id: "lootgen-drop-img",
+    status: "applied",
+    detail: `Inserted ${LOOTGEN_IMG_DECL} in js/Bundle.js.`,
+  };
+}
+
 function applyRenderHullQuote(moduleDir) {
   const renderPath = path.join(moduleDir, "js", "5et", "render.js");
   if (!fs.existsSync(renderPath)) {
@@ -444,7 +801,10 @@ export async function applyPatches({
   const patches = [
     applyOverlayCopy(moduleDir, overlayDir),
     applyOfficialCssSync(moduleDir, officialDir, track, syncFromOfficial),
+    applyOfficialPacksSync(moduleDir, officialDir),
     applyPillStateIgnore(moduleDir),
+    applyMissing5etImports(moduleDir),
+    applyLootgenDropImg(moduleDir),
     applyRenderHullQuote(moduleDir),
     applyModuleManifest({
       moduleDir,

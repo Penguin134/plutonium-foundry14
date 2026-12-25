@@ -410,6 +410,46 @@ test("collects transitive side-effect top-level declarations even when reached v
   assert.equal(res.ok, true, `Expected ok=true, got errors: ${res.errors.join("; ")}`);
 });
 
+test("ignores standard Web-platform globals in unresolved-diff while still catching missing module bindings", async (t) => {
+  const fixture = buildValidFixture(t);
+  const withWebGlobals = fixture.bundleSource.replace(
+    "gm: game.user.isGM,",
+    [
+      "gm: game.user.isGM,",
+      'enc: new TextEncoder().encode("龙"),',
+      "dec: new TextDecoder().decode(new Uint8Array([65])),",
+    ].join("\n    "),
+  );
+  writeFile(path.join(fixture.moduleDir, "js", "Bundle.js"), withWebGlobals);
+  await packZip(fixture);
+
+  const passRes = await verifyBuild(baseOpts(fixture));
+  assert.equal(passRes.ok, true, `Expected ok=true, got errors: ${passRes.errors.join("; ")}`);
+  assert.equal(getCheck(passRes, "unresolved-diff").ok, true);
+
+  const withMissingBindings = withWebGlobals.replace(
+    "gm: game.user.isGM,",
+    [
+      "gm: game.user.isGM,",
+      'brew: BrewUtilRegistry.getBrewUtil("brew"),',
+      "img: _IMG,",
+      'role: roleToCn("gm"),',
+    ].join("\n    "),
+  );
+  writeFile(path.join(fixture.moduleDir, "js", "Bundle.js"), withMissingBindings);
+  await packZip(fixture);
+
+  const failRes = await verifyBuild(baseOpts(fixture));
+  assert.equal(failRes.ok, false);
+  const unresolvedDetail = getCheck(failRes, "unresolved-diff").detail;
+  assert.equal(getCheck(failRes, "unresolved-diff").ok, false);
+  assert.match(unresolvedDetail, /\bBrewUtilRegistry\b/);
+  assert.match(unresolvedDetail, /\b_IMG\b/);
+  assert.match(unresolvedDetail, /\broleToCn\b/);
+  assert.doesNotMatch(unresolvedDetail, /\bTextEncoder\b/);
+  assert.doesNotMatch(unresolvedDetail, /\bTextDecoder\b/);
+});
+
 test("CLI exits 0 on valid build and 1 on failing build", async (t) => {
   const fixture = buildValidFixture(t);
   await packZip(fixture);

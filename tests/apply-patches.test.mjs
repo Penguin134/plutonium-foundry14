@@ -513,3 +513,177 @@ test("applyPatches detects PILL_STATE__IGNORE after a side-effect import and lat
       ),
   );
 });
+
+test("applyPatches repairs missing-5et-imports, lootgen-drop-img, and official-packs-sync idempotently", async (t) => {
+  const rootDir = makeTempDir(t);
+  const { moduleDir, officialDir, officialManifest } = createCommunityFixture(rootDir);
+
+  writeFile(
+    path.join(moduleDir, "js", "5et", "utils-brew", "utils-brew-registry.js"),
+    "export class BrewUtilRegistry {}\n",
+  );
+  writeFile(
+    path.join(
+      moduleDir,
+      "js",
+      "5et",
+      "scalecreature",
+      "scalecreature-damage-expression.js",
+    ),
+    "export class ScaleCreatureDamageExpression {}\n",
+  );
+  writeFile(
+    path.join(moduleDir, "js", "5et", "scalecreature", "scalecreature-utils.js"),
+    "export class ScaleCreatureUtils {}\n",
+  );
+  writeFile(
+    path.join(moduleDir, "js", "Bundle.js"),
+    [
+      'import {EVNT_VALCHANGE, PILL_STATE__NO} from "./5et/filter/filter-constants.js";',
+      "export function demo(state) {",
+      "\tif (state === PILL_STATE__IGNORE) return EVNT_VALCHANGE;",
+      "\treturn [BrewUtilRegistry, ScaleCreatureDamageExpression, ScaleCreatureUtils, PILL_STATE__NO];",
+      "}",
+      "class LootGenOutputFvtt {",
+      "\tstatic icon() { return { src: _IMG }; }",
+      "}",
+      "",
+    ].join("\n"),
+  );
+
+  // Legacy NeDB macros.db present while module.json points to packs/macros
+  const manifestPath = path.join(moduleDir, "module.json");
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  manifest.packs = [
+    {
+      name: "macros",
+      label: "Macros",
+      path: "packs/macros",
+      module: "plutonium",
+      system: "dnd5e",
+      type: "Macro",
+    },
+  ];
+  writeFile(manifestPath, JSON.stringify(manifest, null, 2));
+  writeFile(path.join(moduleDir, "packs", "macros.db"), '{"name":"old"}\n');
+  writeFile(path.join(officialDir, "packs", "macros", "CURRENT"), "MANIFEST-000002\n");
+  writeFile(path.join(officialDir, "packs", "macros", "000005.ldb"), "leveldb-data");
+
+  const opts = {
+    moduleDir,
+    overlayDir: OVERLAY_DIR,
+    officialDir,
+    officialManifest,
+    repo: REPO_SLUG,
+    releaseVersion: "2.20.7.cn.1.1",
+    track: "community",
+    syncFromOfficial: { css: true, compatibility: true, systems: true },
+  };
+
+  const first = await applyPatches(opts);
+  assert.equal(getPatchStatus(first, "missing-5et-imports"), "applied");
+  assert.equal(getPatchStatus(first, "lootgen-drop-img"), "applied");
+  assert.equal(getPatchStatus(first, "official-packs-sync"), "applied");
+
+  const patchedBundle = fs.readFileSync(path.join(moduleDir, "js", "Bundle.js"), "utf8");
+  assert.ok(
+    patchedBundle.includes(
+      'import {BrewUtilRegistry} from "./5et/utils-brew/utils-brew-registry.js";',
+    ),
+  );
+  assert.ok(
+    patchedBundle.includes(
+      'import {ScaleCreatureDamageExpression} from "./5et/scalecreature/scalecreature-damage-expression.js";',
+    ),
+  );
+  assert.ok(
+    patchedBundle.includes(
+      'import {ScaleCreatureUtils} from "./5et/scalecreature/scalecreature-utils.js";',
+    ),
+  );
+  const imgDecl = 'const _IMG = "icons/containers/chest/chest-worn-oak-tan.webp";';
+  const imgIdx = patchedBundle.indexOf(imgDecl);
+  const classIdx = patchedBundle.indexOf("class LootGenOutputFvtt");
+  assert.ok(imgIdx !== -1 && classIdx !== -1 && imgIdx < classIdx);
+
+  assert.equal(
+    fs.readFileSync(path.join(moduleDir, "packs", "macros", "CURRENT"), "utf8"),
+    "MANIFEST-000002\n",
+  );
+  assert.equal(fs.existsSync(path.join(moduleDir, "packs", "macros.db")), false);
+
+  // Double-run idempotency
+  const second = await applyPatches(opts);
+  assert.equal(getPatchStatus(second, "missing-5et-imports"), "already-fixed");
+  assert.equal(getPatchStatus(second, "lootgen-drop-img"), "already-fixed");
+  assert.equal(getPatchStatus(second, "official-packs-sync"), "already-fixed");
+
+  const secondBundle = fs.readFileSync(path.join(moduleDir, "js", "Bundle.js"), "utf8");
+  assert.equal(secondBundle, patchedBundle);
+});
+
+test("applyPatches merges missing-5et-imports into existing specifier import and skips when unused", async (t) => {
+  const rootDir = makeTempDir(t);
+  const { moduleDir } = createCommunityFixture(rootDir);
+
+  writeFile(
+    path.join(moduleDir, "js", "5et", "scalecreature", "scalecreature-utils.js"),
+    "export const OTHER_UTIL = 1;\nexport class ScaleCreatureUtils {}\n",
+  );
+  writeFile(
+    path.join(moduleDir, "js", "Bundle.js"),
+    [
+      'import {OTHER_UTIL} from "./5et/scalecreature/scalecreature-utils.js";',
+      "export const out = [OTHER_UTIL, ScaleCreatureUtils];",
+      "",
+    ].join("\n"),
+  );
+
+  const report = await applyPatches({
+    moduleDir,
+    overlayDir: OVERLAY_DIR,
+    repo: REPO_SLUG,
+    releaseVersion: "2.20.7.cn.1.1",
+    track: "community",
+  });
+
+  assert.equal(getPatchStatus(report, "missing-5et-imports"), "applied");
+  assert.equal(getPatchStatus(report, "lootgen-drop-img"), "skipped");
+  assert.equal(getPatchStatus(report, "official-packs-sync"), "skipped");
+
+  const bundle = fs.readFileSync(path.join(moduleDir, "js", "Bundle.js"), "utf8");
+  assert.ok(
+    bundle.includes(
+      'import {OTHER_UTIL, ScaleCreatureUtils} from "./5et/scalecreature/scalecreature-utils.js";',
+    ),
+  );
+  assert.equal(bundle.match(/scalecreature-utils\.js/g)?.length, 1);
+});
+
+test("applyPatches keeps legacy packs/macros.db when module.json still references it", async (t) => {
+  const rootDir = makeTempDir(t);
+  const { moduleDir, officialDir } = createCommunityFixture(rootDir);
+
+  const manifestPath = path.join(moduleDir, "module.json");
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  manifest.packs = [
+    { name: "macros", label: "Macros", path: "packs/macros", type: "Macro" },
+    { name: "legacy", label: "Legacy", path: "packs/macros.db", type: "Macro" },
+  ];
+  writeFile(manifestPath, JSON.stringify(manifest, null, 2));
+  writeFile(path.join(moduleDir, "packs", "macros.db"), '{"keep":true}\n');
+  writeFile(path.join(officialDir, "packs", "macros", "CURRENT"), "MANIFEST-000002\n");
+
+  const report = await applyPatches({
+    moduleDir,
+    overlayDir: OVERLAY_DIR,
+    officialDir,
+    repo: REPO_SLUG,
+    releaseVersion: "2.20.7.cn.1.1",
+    track: "community",
+  });
+
+  assert.equal(getPatchStatus(report, "official-packs-sync"), "applied");
+  assert.equal(fs.existsSync(path.join(moduleDir, "packs", "macros", "CURRENT")), true);
+  assert.equal(fs.existsSync(path.join(moduleDir, "packs", "macros.db")), true);
+});

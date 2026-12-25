@@ -17,6 +17,46 @@ const BARE_HULL_LITERAL = "getSectionTitle_(船体)";
 const ZIP_ROOT_PREFIX = "plutonium-cn/";
 const ZIP_MANIFEST_ENTRY = "plutonium-cn/module.json";
 
+const STANDARD_WEB_GLOBALS = new Set([
+  "TextEncoder",
+  "TextDecoder",
+  "WeakMap",
+  "WeakSet",
+  "structuredClone",
+  "AbortController",
+  "AbortSignal",
+  "URL",
+  "URLSearchParams",
+  "crypto",
+  "performance",
+  "queueMicrotask",
+  "Intl",
+  "BigInt",
+  "Blob",
+  "File",
+  "FormData",
+  "Headers",
+  "Request",
+  "Response",
+  "fetch",
+  "atob",
+  "btoa",
+  "Uint8Array",
+  "ArrayBuffer",
+  "DataView",
+  "Symbol",
+  "Proxy",
+  "Reflect",
+  "Promise",
+  "Map",
+  "Set",
+  "Error",
+  "TypeError",
+  "RangeError",
+  "SyntaxError",
+  "ReferenceError",
+]);
+
 const PARSE_OPTS = {
   sourceType: "module",
   plugins: [
@@ -706,7 +746,10 @@ function checkUnresolvedDiff({
 
   const newUnresolved = [...delivUnresolved.keys()]
     .filter(
-      (ident) => !officialUnresolved.has(ident) && !sideEffectProvided.has(ident),
+      (ident) =>
+        !officialUnresolved.has(ident) &&
+        !sideEffectProvided.has(ident) &&
+        !STANDARD_WEB_GLOBALS.has(ident),
     )
     .sort();
 
