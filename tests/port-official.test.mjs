@@ -1,0 +1,457 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { parse } from "@babel/parser";
+import {
+  portOfficial,
+  regenerateSearchIndexIsolated,
+} from "../scripts/port-official.mjs";
+
+const PARSE_OPTS = {
+  sourceType: "module",
+  plugins: [
+    "jsx",
+    "classProperties",
+    "optionalChaining",
+    "objectRestSpread",
+    "importAttributes",
+  ],
+  errorRecovery: true,
+};
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function writeFile(filePath, content) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, content, "utf8");
+}
+
+function buildSyntheticPortFixture(t) {
+  const root = makeTempDir("pf14-port-test-");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const refOfficialDir = path.join(root, "ref-official");
+  const refCnDir = path.join(root, "ref-cn");
+  const officialDir = path.join(root, "new-official");
+  const mirrorDir = path.join(root, "mirror");
+  const outDir = path.join(root, "out", "plutonium-cn");
+  const cacheDir = path.join(root, "cache");
+  const overridesPath = path.join(root, "port-overrides.json");
+
+  const refOfficialBundle = [
+    "// === bundle header anchor unique 0001 ===",
+    'import {EVNT_VALCHANGE, PILL_STATE__NO} from "./5et/filter/filter-constants.js";',
+    "const headerMarkerLineAlpha = 'header-marker-line-alpha-unique';",
+    "// src/5et/foo.js",
+    "class Foo$1 {",
+    "  constructor(label) { this.label = label; }",
+    "}",
+    "const unusedFooConst$3 = 999;",
+    "// end src/5et/foo.js",
+    "const afterFooSectionUniqueAnchor = 'after-foo-section-unique-anchor';",
+    "export function createFooInstance() {",
+    "  return new Foo$1('ok');",
+    "}",
+    "class UtilFvttMinimumRolesContainer {",
+    "  static getMinimumRolesEnum() {",
+    "    const roleKeys = Object.keys(CONST.USER_ROLES);",
+    "    return roleKeys.map(name => ({",
+    "      name: name.toTitleCase(),",
+    "      value: CONST.USER_ROLES[name],",
+    "    }));",
+    "  }",
+    "}",
+    "const middleUniqueAnchorDivider = 'middle-unique-anchor-divider-001';",
+    "export function renderSettingsPanel(ent) {",
+    '  const title = "Minimum Role";',
+    '  const fallback = "Save Changes";',
+    "  const key = ent.name;",
+    "  return { title, fallback, key, evt: EVNT_VALCHANGE, no: PILL_STATE__NO };",
+    "}",
+    "const footerUniqueAnchorMarker = 'footer-unique-anchor-marker-999';",
+    "",
+  ].join("\n");
+
+  const refCnBundle = [
+    "// === bundle header anchor unique 0001 ===",
+    'import {EVNT_VALCHANGE, PILL_STATE__NO} from "./5et/filter/filter-constants.js";',
+    "const headerMarkerLineAlpha = 'header-marker-line-alpha-unique';",
+    'import {Foo} from "./5et/foo.js";',
+    "const afterFooSectionUniqueAnchor = 'after-foo-section-unique-anchor';",
+    "export function createFooInstance() {",
+    "  return new Foo('ok');",
+    "}",
+    "class UtilFvttMinimumRolesContainer {",
+    "  static getMinimumRolesEnum() {",
+    "    function roleToCn(role) {",
+    "      switch (role) {",
+    '        case "PLAYER": return "玩家";',
+    "        default: return role.toTitleCase();",
+    "      }",
+    "    }",
+    "    const roleKeys = Object.keys(CONST.USER_ROLES);",
+    "    return roleKeys.map(name => ({",
+    "      name: roleToCn(name),",
+    "      value: CONST.USER_ROLES[name],",
+    "    }));",
+    "  }",
+    "}",
+    "const middleUniqueAnchorDivider = 'middle-unique-anchor-divider-001';",
+    "export function renderSettingsPanel(ent) {",
+    '  const title = "最低权限";',
+    '  const fallback = "保存更改";',
+    "  const key = ent.ENG_name;",
+    "  return { title, fallback, key, evt: EVNT_VALCHANGE, no: PILL_STATE__NO };",
+    "}",
+    "const footerUniqueAnchorMarker = 'footer-unique-anchor-marker-999';",
+    "",
+  ].join("\n");
+
+  // New official shifts line numbers, adds a PILL_STATE__IGNORE reference,
+  // refactors `const fallback = "Save Changes";` -> `let fallback = "Save Changes";`
+  // so string-literal fallback is exercised, and keeps a comment containing "Minimum Role"
+  // plus a shadowed local Foo$1 that must not be rewritten.
+  const newOfficialBundle = [
+    "// === new official shifted banner line 1 ===",
+    "// === new official shifted banner line 2 ===",
+    "// === bundle header anchor unique 0001 ===",
+    'import {EVNT_VALCHANGE, PILL_STATE__NO} from "./5et/filter/filter-constants.js";',
+    "const headerMarkerLineAlpha = 'header-marker-line-alpha-unique';",
+    "// src/5et/foo.js",
+    "class Foo$1 {",
+    "  constructor(label) { this.label = label; }",
+    "}",
+    "const unusedFooConst$3 = 999;",
+    "// end src/5et/foo.js",
+    "const afterFooSectionUniqueAnchor = 'after-foo-section-unique-anchor';",
+    "export function createFooInstance() {",
+    "  return new Foo$1('ok');",
+    "}",
+    "export function shadowedFooCheck() {",
+    "  const Foo$1 = { keepLocal: true };",
+    "  return Foo$1;",
+    "}",
+    "class UtilFvttMinimumRolesContainer {",
+    "  static getMinimumRolesEnum() {",
+    "    const roleKeys = Object.keys(CONST.USER_ROLES);",
+    "    return roleKeys.map(name => ({",
+    "      name: name.toTitleCase(),",
+    "      value: CONST.USER_ROLES[name],",
+    "    }));",
+    "  }",
+    "}",
+    "const middleUniqueAnchorDivider = 'middle-unique-anchor-divider-001';",
+    "// comment mentioning \"Minimum Role\" and \"Save Changes\" must stay intact",
+    "export function renderSettingsPanel(ent) {",
+    '  const title = "Minimum Role";',
+    '  let fallback = "Save Changes";',
+    "  const key = ent.name;",
+    '  const literalMention = "Foo$1";',
+    "  return { title, fallback, key, literalMention, evt: EVNT_VALCHANGE, no: PILL_STATE__NO, ignore: PILL_STATE__IGNORE };",
+    "}",
+    "const footerUniqueAnchorMarker = 'footer-unique-anchor-marker-999';",
+    "",
+  ].join("\n");
+
+  writeFile(path.join(refOfficialDir, "js", "Bundle.js"), refOfficialBundle);
+  writeFile(path.join(refCnDir, "js", "Bundle.js"), refCnBundle);
+  writeFile(path.join(officialDir, "js", "Bundle.js"), newOfficialBundle);
+
+  // Module manifests
+  writeFile(
+    path.join(refCnDir, "module.json"),
+    JSON.stringify(
+      {
+        id: "plutonium-cn",
+        title: "Plutonium CN",
+        version: "2.20.6",
+        compatibility: { minimum: "13", verified: "13" },
+        relationships: {
+          systems: [{ id: "dnd5e", type: "system", compatibility: { minimum: "4.0.0" } }],
+        },
+        esmodules: ["./js/Bundle.js"],
+      },
+      null,
+      2,
+    ),
+  );
+  writeFile(
+    path.join(officialDir, "module.json"),
+    JSON.stringify(
+      {
+        id: "plutonium",
+        title: "Plutonium",
+        version: "2.20.7",
+        compatibility: { minimum: "14", verified: "14.369" },
+        relationships: {
+          systems: [
+            { id: "dnd5e", type: "system", compatibility: { minimum: "6.0.0" } },
+            { id: "pf2e", type: "system", compatibility: { minimum: "7.0.0" } },
+          ],
+        },
+        esmodules: ["./js/Bundle.js"],
+      },
+      null,
+      2,
+    ),
+  );
+
+  // Local 5et modules in refCnDir and mirrorDir
+  writeFile(
+    path.join(refCnDir, "js", "5et", "filter", "filter-constants.js"),
+    [
+      "export const EVNT_VALCHANGE = 'valchange';",
+      "export const PILL_STATE__IGNORE = 0;",
+      "export const PILL_STATE__NO = 2;",
+      "",
+    ].join("\n"),
+  );
+  writeFile(
+    path.join(refCnDir, "js", "5et", "foo.js"),
+    "export class Foo { constructor(label) { this.label = 'old-cn-' + label; } }\n",
+  );
+  writeFile(
+    path.join(refCnDir, "js", "5et", "cn-only.js"),
+    "export const CN_ONLY = true;\n",
+  );
+  writeFile(
+    path.join(mirrorDir, "js", "foo.js"),
+    "export class Foo { constructor(label) { this.label = 'mirror-' + label; } }\n",
+  );
+  writeFile(
+    path.join(mirrorDir, "js", "web-only.js"),
+    "export const WEB_ONLY = true;\n",
+  );
+
+  // Data files: official-new.json only in officialDir; spells.json updated by refCn then mirror
+  writeFile(path.join(officialDir, "data", "official-new.json"), '{"en":"new"}\n');
+  writeFile(path.join(officialDir, "data", "spells.json"), '{"lang":"en"}\n');
+  writeFile(path.join(refCnDir, "data", "spells.json"), '{"lang":"old-cn"}\n');
+  writeFile(path.join(mirrorDir, "data", "spells.json"), '{"lang":"mirror-cn"}\n');
+
+  // Shared/lang/template/node/package/search metadata
+  writeFile(path.join(refCnDir, "lang", "cn.json"), '{"PLU":"中文"}\n');
+  writeFile(path.join(refCnDir, "shared", "SharedConsts.js"), 'export const MODULE_ID = "plutonium-cn";\n');
+  writeFile(path.join(refCnDir, "template", "btn.hbs"), "<button>确定</button>\n");
+  writeFile(path.join(refCnDir, "search", "index-foundry.json"), '[{"n":"fallback"}]\n');
+  writeFile(path.join(refCnDir, "package.json"), '{"name":"plutonium-cn","type":"module"}\n');
+  writeFile(path.join(refCnDir, "node", "generate-search-index.js"), "// unused when skipped\n");
+
+  writeFile(
+    overridesPath,
+    JSON.stringify({ spanOverrides: {}, codeChanges: [], skipImports: [] }, null, 2),
+  );
+
+  return {
+    root,
+    refOfficialDir,
+    refCnDir,
+    officialDir,
+    mirrorDir,
+    outDir,
+    cacheDir,
+    overridesPath,
+  };
+}
+
+test("portOfficial end-to-end synthetic port rewrites symbols, inserts helpers, augments imports, and overlays files cleanly", async (t) => {
+  const fx = buildSyntheticPortFixture(t);
+
+  const report = await portOfficial({
+    officialDir: fx.officialDir,
+    refOfficialDir: fx.refOfficialDir,
+    refCnDir: fx.refCnDir,
+    mirrorDir: fx.mirrorDir,
+    outDir: fx.outDir,
+    cacheDir: fx.cacheDir,
+    overridesPath: fx.overridesPath,
+    regenerateSearchIndex: false,
+  });
+
+  assert.equal(report.externalizedSpansMatched, 1);
+  assert.equal(report.externalizedSpansTotal, 1);
+  assert.ok(report.suffixedRewritesApplied >= 1);
+  assert.equal(report.insertedBlocksApplied, 1);
+  assert.ok(report.lineTranslationsApplied >= 1);
+  assert.ok(report.codeChangesApplied >= 2);
+  assert.ok(report.stringFallbackApplied >= 1);
+  assert.deepEqual(report.autoAugmentedImports, ["PILL_STATE__IGNORE"]);
+  assert.equal(report.searchIndexEntries, null);
+
+  const portedBundle = fs.readFileSync(path.join(fx.outDir, "js", "Bundle.js"), "utf8");
+  const ast = parse(portedBundle, PARSE_OPTS);
+  assert.equal((ast.errors ?? []).length, 0);
+
+  assert.ok(portedBundle.includes('import {Foo} from "./5et/foo.js";'));
+  assert.ok(portedBundle.includes("return new Foo('ok');"));
+  // Local shadowed Foo$1 and string literal "Foo$1" stay intact.
+  assert.ok(portedBundle.includes("const Foo$1 = { keepLocal: true };"));
+  assert.ok(portedBundle.includes('const literalMention = "Foo$1";'));
+  // Inserted helper and translated call site.
+  assert.ok(portedBundle.includes("function roleToCn(role)"));
+  assert.ok(portedBundle.includes("name: roleToCn(name),"));
+  // Line dict, code change, and AST string fallback.
+  assert.ok(portedBundle.includes('const title = "最低权限";'));
+  assert.ok(portedBundle.includes('let fallback = "保存更改";'));
+  assert.ok(portedBundle.includes("const key = ent.ENG_name;"));
+  // Comment must not be mutated.
+  assert.ok(
+    portedBundle.includes('// comment mentioning "Minimum Role" and "Save Changes" must stay intact'),
+  );
+  // Auto-augmented import.
+  assert.match(
+    portedBundle,
+    /import\s*\{[^}]*\bPILL_STATE__IGNORE\b[^}]*\}\s*from\s*"\.\/5et\/filter\/filter-constants\.js";/,
+  );
+
+  // Overlay checks for js/5et, mirror JS filtering, and data files.
+  assert.match(
+    fs.readFileSync(path.join(fx.outDir, "js", "5et", "foo.js"), "utf8"),
+    /mirror-/,
+  );
+  assert.ok(fs.existsSync(path.join(fx.outDir, "js", "5et", "cn-only.js")));
+  assert.equal(fs.existsSync(path.join(fx.outDir, "js", "5et", "web-only.js")), false);
+  assert.equal(
+    fs.readFileSync(path.join(fx.outDir, "data", "official-new.json"), "utf8").trim(),
+    '{"en":"new"}',
+  );
+  assert.equal(
+    fs.readFileSync(path.join(fx.outDir, "data", "spells.json"), "utf8").trim(),
+    '{"lang":"mirror-cn"}',
+  );
+
+  // module.json merges official compatibility and systems while preserving CN identity.
+  const manifest = JSON.parse(fs.readFileSync(path.join(fx.outDir, "module.json"), "utf8"));
+  assert.equal(manifest.id, "plutonium-cn");
+  assert.deepEqual(manifest.compatibility, { minimum: "14", verified: "14.369" });
+  assert.deepEqual(manifest.relationships.systems, [
+    { id: "dnd5e", type: "system", compatibility: { minimum: "6.0.0" } },
+    { id: "pf2e", type: "system", compatibility: { minimum: "7.0.0" } },
+  ]);
+
+  assert.equal(fs.existsSync(path.join(fx.outDir, "node_modules")), false);
+});
+
+test("portOfficial respects skipImports and custom codeChanges overrides", async (t) => {
+  const fx = buildSyntheticPortFixture(t);
+  writeFile(
+    fx.overridesPath,
+    JSON.stringify(
+      {
+        spanOverrides: {},
+        codeChanges: [{ a: "return { title, fallback, key, literalMention, evt: EVNT_VALCHANGE, no: PILL_STATE__NO, ignore: PILL_STATE__IGNORE };", b: "return { title, fallback, key, literalMention, evt: EVNT_VALCHANGE, no: PILL_STATE__NO, ignore: PILL_STATE__IGNORE, overridden: true };" }],
+        skipImports: ["./5et/foo.js"],
+      },
+      null,
+      2,
+    ),
+  );
+
+  const report = await portOfficial({
+    officialDir: fx.officialDir,
+    refOfficialDir: fx.refOfficialDir,
+    refCnDir: fx.refCnDir,
+    mirrorDir: fx.mirrorDir,
+    outDir: fx.outDir,
+    cacheDir: fx.cacheDir,
+    overridesPath: fx.overridesPath,
+    regenerateSearchIndex: false,
+  });
+
+  assert.equal(report.externalizedSpansTotal, 0);
+  assert.equal(report.externalizedSpansMatched, 0);
+  const portedBundle = fs.readFileSync(path.join(fx.outDir, "js", "Bundle.js"), "utf8");
+  assert.equal(portedBundle.includes('import {Foo} from "./5et/foo.js";'), false);
+  assert.ok(portedBundle.includes("overridden: true"));
+});
+
+test("regenerateSearchIndexIsolated writes search/index-foundry.json without touching outDir/node_modules", async (t) => {
+  const root = makeTempDir("pf14-search-idx-test-");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const moduleDir = path.join(root, "out", "plutonium-cn");
+  const cacheDir = path.join(root, "cache");
+  const toolsNm = path.join(cacheDir, "search-index-tools", "node_modules");
+
+  // Fake cached dependencies so no network install is attempted.
+  writeFile(
+    path.join(toolsNm, "5etools-utils", "package.json"),
+    JSON.stringify({ name: "5etools-utils", version: "0.0.0", main: "index.js" }),
+  );
+  writeFile(
+    path.join(toolsNm, "5etools-utils", "index.js"),
+    "export const tag = 'fake-utils';\n",
+  );
+  writeFile(
+    path.join(toolsNm, "commander", "package.json"),
+    JSON.stringify({ name: "commander", version: "0.0.0", main: "index.js" }),
+  );
+  writeFile(
+    path.join(toolsNm, "commander", "index.js"),
+    "export const program = 'fake-commander';\n",
+  );
+
+  writeFile(path.join(moduleDir, "package.json"), JSON.stringify({ name: "test-mod", type: "module" }));
+  writeFile(path.join(moduleDir, "data", "spells.json"), JSON.stringify([{ name: "火球术" }, { name: "魔导箭" }]));
+  writeFile(
+    path.join(moduleDir, "node", "generate-search-index.js"),
+    [
+      'import fs from "node:fs";',
+      'import path from "node:path";',
+      'import { tag } from "5etools-utils";',
+      'import { program } from "commander";',
+      'const spells = JSON.parse(fs.readFileSync(path.join("data", "spells.json"), "utf8"));',
+      'fs.mkdirSync("search", { recursive: true });',
+      'const payload = spells.map(s => ({ n: s.name, tag, program }));',
+      'fs.writeFileSync(path.join("search", "index-foundry.json"), JSON.stringify(payload));',
+      "",
+    ].join("\n"),
+  );
+
+  const res = await regenerateSearchIndexIsolated({ moduleDir, cacheDir });
+  assert.deepEqual(res, { ok: true, entryCount: 2 });
+
+  const idxPath = path.join(moduleDir, "search", "index-foundry.json");
+  assert.ok(fs.existsSync(idxPath));
+  const parsed = JSON.parse(fs.readFileSync(idxPath, "utf8"));
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].n, "火球术");
+  assert.equal(parsed[0].tag, "fake-utils");
+
+  // Clean isolation guarantees.
+  assert.equal(fs.existsSync(path.join(moduleDir, "node_modules")), false);
+  assert.equal(fs.existsSync(path.join(cacheDir, "search-index-run")), false);
+  // Target cached node_modules must remain intact after junction/symlink cleanup.
+  assert.ok(fs.existsSync(path.join(toolsNm, "5etools-utils", "index.js")));
+});
+
+test("regenerateSearchIndexIsolated cleans up staging directory when generator fails", async (t) => {
+  const root = makeTempDir("pf14-search-idx-fail-");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const moduleDir = path.join(root, "out", "plutonium-cn");
+  const cacheDir = path.join(root, "cache");
+  const toolsNm = path.join(cacheDir, "search-index-tools", "node_modules");
+
+  writeFile(path.join(toolsNm, "5etools-utils", "package.json"), "{}");
+  writeFile(path.join(toolsNm, "commander", "package.json"), "{}");
+  writeFile(path.join(moduleDir, "package.json"), JSON.stringify({ name: "test-mod", type: "module" }));
+  writeFile(path.join(moduleDir, "data", "spells.json"), "[]");
+  writeFile(
+    path.join(moduleDir, "node", "generate-search-index.js"),
+    'process.stderr.write("boom"); process.exit(1);\n',
+  );
+
+  await assert.rejects(
+    () => regenerateSearchIndexIsolated({ moduleDir, cacheDir }),
+    /generate-search-index\.js/,
+  );
+
+  assert.equal(fs.existsSync(path.join(moduleDir, "node_modules")), false);
+  assert.equal(fs.existsSync(path.join(cacheDir, "search-index-run")), false);
+  assert.ok(fs.existsSync(path.join(toolsNm, "5etools-utils", "package.json")));
+});
