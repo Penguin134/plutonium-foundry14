@@ -16,10 +16,10 @@ on:
         required: false
         type: choice
         options:
-          - ""
+          - "(default)"
           - community
           - official-port
-        default: ""
+        default: "(default)"
       community_tag:
         description: "Optional community.tag override"
         required: false
@@ -97,7 +97,8 @@ jobs:
 
           const configPath = "upstream.json";
           const beforeText = fs.readFileSync(configPath, "utf8");
-          const cfg = JSON.parse(beforeText);
+          const beforeCfg = JSON.parse(beforeText);
+          const cfg = structuredClone(beforeCfg);
           const eventName = process.env.EVENT_NAME || "";
           const refName = process.env.REF_NAME || "";
 
@@ -118,7 +119,9 @@ jobs:
             isDryRun = process.env.INPUT_DRY_RUN === "true";
 
             const trimOpt = (key) => (process.env[key] || "").trim();
-            const trackOverride = trimOpt("INPUT_TRACK");
+            const rawTrackOverride = trimOpt("INPUT_TRACK");
+            const trackOverride =
+              rawTrackOverride === "(default)" ? "" : rawTrackOverride;
             const versionOverride = trimOpt("INPUT_RELEASE_VERSION");
             const communityTagOverride = trimOpt("INPUT_COMMUNITY_TAG");
             const officialTagOverride = trimOpt("INPUT_OFFICIAL_TAG");
@@ -144,9 +147,12 @@ jobs:
               cfg.portFallback.referenceOfficialTag = refOfficialTagOverride;
             }
 
-            const afterText = `${JSON.stringify(cfg, null, 2)}\n`;
-            if (afterText !== beforeText) {
-              fs.writeFileSync(configPath, afterText, "utf8");
+            if (JSON.stringify(beforeCfg) !== JSON.stringify(cfg)) {
+              fs.writeFileSync(
+                configPath,
+                `${JSON.stringify(cfg, null, 2)}\n`,
+                "utf8",
+              );
               upstreamChanged = true;
             }
           } else {
@@ -184,6 +190,31 @@ jobs:
           );
           EOF
 
+      - name: Preflight release guards
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run != true
+        env:
+          RELEASE_TAG: ${{ steps.resolve.outputs.release_tag }}
+          UPSTREAM_CHANGED: ${{ steps.resolve.outputs.upstream_changed }}
+          TARGET_REF: ${{ github.ref }}
+        run: |
+          if [ "${UPSTREAM_CHANGED}" = "true" ] && [ "${TARGET_REF}" != "refs/heads/main" ]; then
+            echo "Refusing to commit updated upstream.json from non-main ref \"${TARGET_REF}\". Re-run on main or use dry_run=true." >&2
+            exit 1
+          fi
+          TARGET_SHA="$(git rev-parse HEAD)"
+          REMOTE_LINES="$(git ls-remote --tags origin "refs/tags/${RELEASE_TAG}" "refs/tags/${RELEASE_TAG}^{}")"
+          if [ -n "${REMOTE_LINES}" ]; then
+            REMOTE_SHA="$(printf '%s\n' "${REMOTE_LINES}" | awk '/\^\{\}$/ { sha=$1 } !/\^\{\}$/ && !sha { sha=$1 } END { print sha }')"
+            if [ "${UPSTREAM_CHANGED}" = "true" ]; then
+              echo "Tag ${RELEASE_TAG} already exists on origin (${REMOTE_SHA}); refusing to commit upstream.json bump before tag collision." >&2
+              exit 1
+            fi
+            if [ "${REMOTE_SHA}" != "${TARGET_SHA}" ]; then
+              echo "Tag ${RELEASE_TAG} already exists on origin pointing to ${REMOTE_SHA}, expected ${TARGET_SHA}." >&2
+              exit 1
+            fi
+          fi
+
       - name: Install dependencies
         run: npm ci
 
@@ -206,9 +237,10 @@ jobs:
             fs.readFileSync("dist/patch-report.json", "utf8"),
           );
           const portReportPath = "dist/port-report.json";
-          const portReport = fs.existsSync(portReportPath)
-            ? JSON.parse(fs.readFileSync(portReportPath, "utf8"))
-            : null;
+          const portReport =
+            cfg.track === "official-port" && fs.existsSync(portReportPath)
+              ? JSON.parse(fs.readFileSync(portReportPath, "utf8"))
+              : null;
 
           const manifestUrl = `https://github.com/${cfg.repo}/releases/latest/download/module.json`;
           const releaseTag = process.env.RELEASE_TAG || `v${cfg.releaseVersion}`;

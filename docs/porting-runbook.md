@@ -29,7 +29,7 @@ npm run install:local
 git add upstream.json
 git commit -m "chore(release): bump upstream.json to 2.20.8.cn.1.1"
 git tag v2.20.8.cn.1.1
-git push origin main --tags
+git push origin main v2.20.8.cn.1.1
 ```
 
 ---
@@ -111,7 +111,7 @@ PowerShell 5.1 请将上述多行参数合并为单行或使用反引号 `` ` ``
    - `"startAnchors"` / `"endAnchors"` — 覆盖边界锚点行数组
 2. **`codeChanges`**：手动补充或修正行级替换，每项支持：
    - `"a"`（或 `"from"`）：官方原行（去首尾空白）
-   - `"b"`（或 `"to"`）：目标替换行（空字符串表示删除该行）
+   - `"b"`（或 `"to"`）：目标替换行（空字符串表示将该行置空，保留 1-to-1 行号对齐而不删除行索引）
    - `"refLine"`（可选）：参考版行号，在投影位置 ±30 行窗口内匹配最近一处
    - `"all": true`（可选）：替换所有未删除且未修改的匹配行
    - 若同时省略 `refLine` 与 `all`，仅当该行在保留代码中唯一出现时生效

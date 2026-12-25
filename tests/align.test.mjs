@@ -384,3 +384,32 @@ test("extractInsertedBlocks detects declarations referenced inside template lite
   assert.deepEqual(blocks[0].declaredNames, ["cnRePtLeading"]);
   assert.deepEqual(blocks[0].lines, ["const cnRePtLeading = new RegExp(`中文`).source;"]);
 });
+
+test("extractInsertedBlocks detects external reference even when pure-insert helper self-references >= 10 lines", () => {
+  const refOfficial = [
+    "// === header anchor self-ref-many unique line ===",
+    "const beforeSelfRefAnchorLine = 'before-self-ref-anchor-unique';",
+    "const afterSelfRefAnchorLine = 'after-self-ref-anchor-unique';",
+    "export function callBigHelper(v) { return v; }",
+    "// === footer anchor self-ref-many unique line ===",
+  ];
+  const selfRefLines = Array.from(
+    { length: 10 },
+    (_, i) => `  bigCnHelper.step${i} = ${i};`,
+  );
+  const refCn = [
+    "// === header anchor self-ref-many unique line ===",
+    "const beforeSelfRefAnchorLine = 'before-self-ref-anchor-unique';",
+    "function bigCnHelper(v) { return v; }",
+    ...selfRefLines,
+    "const afterSelfRefAnchorLine = 'after-self-ref-anchor-unique';",
+    "export function callBigHelper(v) { return bigCnHelper(v); }",
+    "// === footer anchor self-ref-many unique line ===",
+  ];
+
+  const alignment = alignLines(refOfficial, refCn);
+  const blocks = extractInsertedBlocks(refOfficial, refCn, alignment.gaps);
+  assert.equal(blocks.length, 1);
+  assert.deepEqual(blocks[0].declaredNames, ["bigCnHelper"]);
+  assert.equal(blocks[0].lines.length, 11);
+});

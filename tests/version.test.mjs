@@ -58,6 +58,9 @@ test("validateReleaseVersion enforces track grammar", () => {
     ["2.20.7.cn.1.1", "official-port"],
     ["2.20.8.0.1", "community"],
     ["2.20.7.cn.1.1", "unknown"],
+    ["2.20.7.cn.1.1", "toString"],
+    ["2.20.7.cn.1.1", "__proto__"],
+    ["2.20.7.cn.1.1", "constructor"],
   ]) {
     const res = validateReleaseVersion(ver, track);
     assert.equal(res.ok, false, `Expected (${ver}, ${track}) to be rejected`);

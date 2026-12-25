@@ -1,6 +1,6 @@
 {
   "name": "plutonium-foundry14",
-  "version": "2.20.7.cn.1.1",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "description": "Foundry VTT v14 Plutonium CN patch & dual-track build repository",

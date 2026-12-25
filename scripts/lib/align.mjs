@@ -595,8 +595,8 @@ export function extractInsertedBlocks(aLines, bLines, gaps) {
 
   if (candidates.length === 0) return [];
 
-  // Single linear pass over bLines to index where candidate names appear outside comments/strings.
-  const nameLines = new Map();
+  // Single linear pass over bLines to track O(1) min/max line indices per candidate name.
+  const nameLineBounds = new Map();
   for (let i = 0; i < bLines.length; i += 1) {
     const cleaned = stripStringsAndComments(bLines[i]);
     if (!cleaned) continue;
@@ -605,29 +605,26 @@ export function extractInsertedBlocks(aLines, bLines, gaps) {
     while ((m = IDENT_TOKEN_RE.exec(cleaned)) !== null) {
       const tok = m[0];
       if (!allCandidateNames.has(tok)) continue;
-      let linesForTok = nameLines.get(tok);
-      if (!linesForTok) {
-        linesForTok = new Set();
-        nameLines.set(tok, linesForTok);
+      const bounds = nameLineBounds.get(tok);
+      if (!bounds) {
+        nameLineBounds.set(tok, { min: i, max: i });
+      } else {
+        if (i < bounds.min) bounds.min = i;
+        if (i > bounds.max) bounds.max = i;
       }
-      if (linesForTok.size < 8) linesForTok.add(i);
     }
   }
 
   const blocks = [];
   for (const c of candidates) {
     const referencedNames = c.addedNames.filter((name) => {
-      const hits = nameLines.get(name);
-      if (!hits) return false;
-      const declLine = c.declLineByName.get(name);
-      for (const lineIdx of hits) {
-        if (c.isPureInsert) {
-          if (lineIdx < c.bStart || lineIdx >= c.bEnd) return true;
-        } else if (lineIdx !== declLine) {
-          return true;
-        }
+      const bounds = nameLineBounds.get(name);
+      if (!bounds) return false;
+      if (c.isPureInsert) {
+        return bounds.min < c.bStart || bounds.max >= c.bEnd;
       }
-      return false;
+      const declLine = c.declLineByName.get(name);
+      return bounds.min !== declLine || bounds.max !== declLine;
     });
     if (referencedNames.length === 0) continue;
 

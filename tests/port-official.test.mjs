@@ -967,3 +967,54 @@ test("portOfficial keeps newer/equal refCn over older mirror and merges official
     ),
   );
 });
+
+test("portOfficial preserves OptionalCallExpression untranslatable args and ignores null codeChanges b value", async (t) => {
+  const fx = buildSyntheticPortFixture(t);
+  const nextOfficialBundle = fs
+    .readFileSync(path.join(fx.officialDir, "js", "Bundle.js"), "utf8")
+    .replace(
+      "return { title, fallback, key, literalMention, evt: EVNT_VALCHANGE, no: PILL_STATE__NO, ignore: PILL_STATE__IGNORE };",
+      [
+        'const optFlag = ent?.getFlag("mod", "Save Changes");',
+        'const optMap = ent?.map?.get("Save Changes");',
+        'const optCls = ent?.el?.classList?.add("Save Changes");',
+        "return { title, fallback, key, literalMention, optFlag, optMap, optCls, evt: EVNT_VALCHANGE, no: PILL_STATE__NO, ignore: PILL_STATE__IGNORE };",
+      ].join("\n  "),
+    );
+  writeFile(path.join(fx.officialDir, "js", "Bundle.js"), nextOfficialBundle);
+  writeFile(
+    fx.overridesPath,
+    JSON.stringify(
+      {
+        spanOverrides: {},
+        codeChanges: [
+          { a: 'const title = "Minimum Role";', b: null },
+        ],
+        skipImports: [],
+      },
+      null,
+      2,
+    ),
+  );
+
+  await portOfficial({
+    officialDir: fx.officialDir,
+    refOfficialDir: fx.refOfficialDir,
+    refCnDir: fx.refCnDir,
+    mirrorDir: fx.mirrorDir,
+    outDir: fx.outDir,
+    cacheDir: fx.cacheDir,
+    overridesPath: fx.overridesPath,
+    regenerateSearchIndex: false,
+  });
+
+  const out = fs.readFileSync(path.join(fx.outDir, "js", "Bundle.js"), "utf8");
+  // null replacement must NOT erase the line (so normal translation still applies).
+  assert.ok(out.includes('const title = "最低权限";'));
+  // Optional chaining calls to untranslatable methods must preserve string keys.
+  assert.ok(out.includes('const optFlag = ent?.getFlag("mod", "Save Changes");'));
+  assert.ok(out.includes('const optMap = ent?.map?.get("Save Changes");'));
+  assert.ok(out.includes('const optCls = ent?.el?.classList?.add("Save Changes");'));
+  // Normal UI string literal fallback still runs.
+  assert.ok(out.includes('let fallback = "保存更改";'));
+});

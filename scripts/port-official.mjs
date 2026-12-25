@@ -453,17 +453,27 @@ function encodeStringForQuote(value, quote) {
 
 function isInsideUntranslatableCall(nodePath) {
   const parent = nodePath.parent;
-  if (parent.type !== "CallExpression" || nodePath.listKey !== "arguments") {
+  if (
+    (parent.type !== "CallExpression" &&
+      parent.type !== "OptionalCallExpression") ||
+    nodePath.listKey !== "arguments"
+  ) {
     return false;
   }
   const callee = parent.callee;
   if (callee.type === "Identifier" && UNTRANSLATABLE_CALL_NAMES.has(callee.name)) {
     return true;
   }
-  if (callee.type === "MemberExpression" && !callee.computed && callee.property?.type === "Identifier") {
+  if (
+    (callee.type === "MemberExpression" ||
+      callee.type === "OptionalMemberExpression") &&
+    !callee.computed &&
+    callee.property?.type === "Identifier"
+  ) {
     if (UNTRANSLATABLE_CALL_NAMES.has(callee.property.name)) return true;
     if (
-      callee.object?.type === "MemberExpression" &&
+      (callee.object?.type === "MemberExpression" ||
+        callee.object?.type === "OptionalMemberExpression") &&
       !callee.object.computed &&
       callee.object.property?.name === "classList"
     ) {
@@ -1096,8 +1106,12 @@ function countSearchIndexEntries(data) {
 }
 
 function unlinkNodeModulesLink(linkPath) {
-  if (!fs.existsSync(linkPath)) return;
-  const stat = fs.lstatSync(linkPath);
+  let stat;
+  try {
+    stat = fs.lstatSync(linkPath);
+  } catch {
+    return;
+  }
   if (stat.isSymbolicLink()) {
     fs.unlinkSync(linkPath);
   } else {
@@ -1135,24 +1149,34 @@ export async function regenerateSearchIndexIsolated({ moduleDir, cacheDir }) {
         "utf8",
       );
     }
-    if (process.platform === "win32") {
-      execFileSync(
-        "cmd.exe",
-        ["/d", "/s", "/c", "npm install --no-audit --no-fund 5etools-utils commander"],
-        {
-          cwd: toolsDir,
-          stdio: "pipe",
-        },
-      );
-    } else {
-      execFileSync(
-        "npm",
-        ["install", "--no-audit", "--no-fund", "5etools-utils", "commander"],
-        {
-          cwd: toolsDir,
-          stdio: "pipe",
-        },
-      );
+    try {
+      if (process.platform === "win32") {
+        execFileSync(
+          "cmd.exe",
+          ["/d", "/s", "/c", "npm install --no-audit --no-fund 5etools-utils commander"],
+          {
+            cwd: toolsDir,
+            stdio: "pipe",
+            encoding: "utf8",
+          },
+        );
+      } else {
+        execFileSync(
+          "npm",
+          ["install", "--no-audit", "--no-fund", "5etools-utils", "commander"],
+          {
+            cwd: toolsDir,
+            stdio: "pipe",
+            encoding: "utf8",
+          },
+        );
+      }
+    } catch (err) {
+      const stderr = err?.stderr ? String(err.stderr).trim() : "";
+      const detail = stderr || (err instanceof Error ? err.message : String(err));
+      throw new Error(`npm install (search-index-tools) failed: ${detail}`, {
+        cause: err,
+      });
     }
   }
 
@@ -1631,10 +1655,12 @@ export async function portOfficial({
   };
 
   for (const ov of overrides.codeChanges) {
-    const a = String(ov.a ?? ov.from ?? "").trim();
-    const hasReplacement = ov.b !== undefined || ov.to !== undefined;
-    const b = String(ov.b ?? ov.to ?? "").trim();
-    if (!a || !hasReplacement || b === a) continue;
+    const rawA = ov.a !== undefined ? ov.a : ov.from;
+    const rawB = ov.b !== undefined ? ov.b : ov.to;
+    if (typeof rawA !== "string" || typeof rawB !== "string") continue;
+    const a = rawA.trim();
+    const b = rawB.trim();
+    if (!a || b === a) continue;
     if (typeof ov.refLine === "number") {
       const approx = projection.projectLine(ov.refLine);
       const lo = Math.max(0, approx - 30);

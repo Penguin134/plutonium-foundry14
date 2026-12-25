@@ -2,10 +2,26 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { parse } from "@babel/parser";
+import _traverse from "@babel/traverse";
 import {
   expectedTagForVersion,
   validateReleaseVersion,
 } from "./lib/version.mjs";
+
+const traverse = typeof _traverse === "function" ? _traverse : _traverse.default;
+
+const PARSE_OPTS = {
+  sourceType: "module",
+  plugins: [
+    "jsx",
+    "classProperties",
+    "optionalChaining",
+    "objectRestSpread",
+    "importAttributes",
+  ],
+  errorRecovery: true,
+};
 
 const ROLLBOX_STYLE = "./css/patch-rollbox-min.css";
 const MAIN_STYLE = "./css/main.css";
@@ -27,15 +43,7 @@ const MISSING_5ET_IMPORTS = [
   },
 ];
 
-const FILTER_CONSTANTS_IMPORT_RE =
-  /(\bimport\s*\{)([^}]*)(\}\s*from\s*(["'])\.\/5et\/filter\/filter-constants\.js\4[ \t]*;?)/g;
-const IMPORT_STATEMENT_RE =
-  /\bimport\s*(?:\{[^}]*\}\s*from\s*|\*\s*as\s*[\w$]+\s+from\s*|[\w$]+(?:\s*,\s*(?:\{[^}]*\}|\*\s*as\s*[\w$]+))?\s+from\s*)?(["'])[^"']+\1[ \t]*;?/g;
 const BARE_HULL_RE = /getSectionTitle_\(船体\)/g;
-
-function escapeRegExp(text) {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
 
 function isRemoteUrl(value) {
   return /^https?:\/\//i.test(value) || value.startsWith("//");
@@ -45,67 +53,234 @@ function normalizeRelPosixPath(value) {
   return value.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
 }
 
-function isSymbolImported(bundleText, symbolName) {
-  const noComments = stripComments(bundleText);
-  const matches = noComments.matchAll(IMPORT_STATEMENT_RE);
-  for (const match of matches) {
-    const stmt = match[0];
-    const namedMatch = stmt.match(/\bimport\s*(?:[\w$]+\s*,\s*)?\{([^}]*)\}\s*from\b/);
-    if (namedMatch) {
-      const specs = parseImportSpecifiers(namedMatch[1]);
-      for (const spec of specs) {
-        const parts = spec.split(/\s+as\s+/);
-        const localName = (parts[1] ?? parts[0]).trim();
-        if (localName === symbolName) return true;
-      }
-    }
-    const defaultMatch = stmt.match(/\bimport\s+([\w$]+)\s*(?:,\s*(?:\{[^}]*\}|\*\s*as\s*[\w$]+))?\s+from\b/);
-    if (defaultMatch && defaultMatch[1] === symbolName) return true;
-    const nsMatch = stmt.match(/\bimport\s+(?:[\w$]+\s*,\s*)?\*\s*as\s*([\w$]+)\s+from\b/);
-    if (nsMatch && nsMatch[1] === symbolName) return true;
-  }
-  return false;
-}
-
-function isSymbolDeclared(bodyNoComments, symbolName) {
-  const escaped = escapeRegExp(symbolName);
-  const declRe = new RegExp(`\\b(?:class|function|const|let|var)\\s+${escaped}\\b`);
-  return declRe.test(bodyNoComments);
-}
-
-function findImportInsertionIndex(text, eol) {
-  const filterMatches = [...text.matchAll(FILTER_CONSTANTS_IMPORT_RE)];
-  if (filterMatches.length > 0) {
-    const m = filterMatches[0];
-    return m.index + m[0].length;
-  }
-
-  let last5etEnd = -1;
-  for (const match of text.matchAll(IMPORT_STATEMENT_RE)) {
-    const specMatch = match[0].match(/(["'])(\.\/5et\/[^"']+)\1/);
-    if (specMatch) {
-      last5etEnd = match.index + match[0].length;
+function analyzeBundleAst(bundleText) {
+  const ast = parse(bundleText, PARSE_OPTS);
+  const imports = [];
+  for (const node of ast.program.body) {
+    if (node.type === "ImportDeclaration") {
+      imports.push(node);
     }
   }
-  if (last5etEnd !== -1) {
-    return last5etEnd;
+  const topLevelBindings = new Set();
+  const unresolvedRefs = new Set();
+  traverse(ast, {
+    Program(programPath) {
+      for (const name of Object.keys(programPath.scope.bindings)) {
+        topLevelBindings.add(name);
+      }
+    },
+    ReferencedIdentifier(nodePath) {
+      const name = nodePath.node.name;
+      if (!nodePath.scope.getBinding(name)) {
+        unresolvedRefs.add(name);
+      }
+    },
+  });
+  return { ast, imports, topLevelBindings, unresolvedRefs };
+}
+
+function loadBundleAnalysis(bundlePath, bundleCache) {
+  const absPath = path.resolve(bundlePath);
+  if (bundleCache && bundleCache.path === absPath && bundleCache.text !== null) {
+    return { text: bundleCache.text, analysis: bundleCache.analysis };
+  }
+  const text = fs.readFileSync(absPath, "utf8");
+  const analysis = analyzeBundleAst(text);
+  if (bundleCache) {
+    bundleCache.path = absPath;
+    bundleCache.text = text;
+    bundleCache.analysis = analysis;
+  }
+  return { text, analysis };
+}
+
+function writeBundleText(bundlePath, updatedText, bundleCache) {
+  const absPath = path.resolve(bundlePath);
+  fs.writeFileSync(absPath, updatedText, "utf8");
+  if (bundleCache) {
+    bundleCache.path = absPath;
+    bundleCache.text = null;
+    bundleCache.analysis = null;
+  }
+}
+
+function lineSafeInsertIndex(text, idx) {
+  let pos = idx;
+  while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) {
+    pos += 1;
+  }
+  if (text.startsWith("//", pos)) {
+    while (pos < text.length && text[pos] !== "\r" && text[pos] !== "\n") {
+      pos += 1;
+    }
+    return pos;
+  }
+  return idx;
+}
+
+function findImportInsertionIndex(imports, text) {
+  const filterImport = imports.find(
+    (node) =>
+      node.source.value === "./5et/filter/filter-constants.js" &&
+      node.specifiers.some((s) => s.type === "ImportSpecifier"),
+  );
+  if (filterImport) {
+    return lineSafeInsertIndex(text, filterImport.end);
   }
 
-  const lines = text.split(eol);
-  let offset = 0;
-  let lastTopImportEnd = -1;
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed === "" || trimmed.startsWith("//") || trimmed.startsWith("import ")) {
-      if (trimmed.startsWith("import ")) {
-        lastTopImportEnd = offset + line.length;
-      }
-      offset += line.length + eol.length;
+  let last5etImport = null;
+  for (const node of imports) {
+    if (
+      typeof node.source.value === "string" &&
+      node.source.value.startsWith("./5et/")
+    ) {
+      last5etImport = node;
+    }
+  }
+  if (last5etImport) {
+    return lineSafeInsertIndex(text, last5etImport.end);
+  }
+
+  if (imports.length > 0) {
+    return lineSafeInsertIndex(text, imports[imports.length - 1].end);
+  }
+  return -1;
+}
+
+function skipWsAndComments(text, startIdx, endIdx) {
+  let i = startIdx;
+  while (i < endIdx) {
+    const ch = text[i];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      i += 2;
+      while (i < endIdx && text[i] !== "\r" && text[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      const close = text.indexOf("*/", i + 2);
+      if (close === -1 || close + 2 > endIdx) return endIdx;
+      i = close + 2;
       continue;
     }
     break;
   }
-  return lastTopImportEnd;
+  return i;
+}
+
+function findNamedImportBraceBounds(source, importNode) {
+  const defaultSpec = importNode.specifiers.find(
+    (s) => s.type === "ImportDefaultSpecifier",
+  );
+  let scan = defaultSpec ? defaultSpec.end : importNode.start + "import".length;
+  while (scan < importNode.source.start) {
+    scan = skipWsAndComments(source, scan, importNode.source.start);
+    if (defaultSpec && source[scan] === ",") {
+      scan += 1;
+      continue;
+    }
+    if (source[scan] === "{") break;
+    return null;
+  }
+  if (source[scan] !== "{") return null;
+  const braceOpen = scan;
+
+  let back = importNode.source.start - 1;
+  while (back > braceOpen) {
+    while (back > braceOpen && /\s/.test(source[back])) back -= 1;
+    if (back > braceOpen && source[back - 1] === "*" && source[back] === "/") {
+      const open = source.lastIndexOf("/*", back - 2);
+      if (open === -1) return null;
+      back = open - 1;
+      continue;
+    }
+    break;
+  }
+  // Skip the `from` keyword immediately preceding the source specifier.
+  if (back - 3 >= braceOpen && source.slice(back - 3, back + 1) === "from") {
+    back -= 4;
+  }
+  while (back > braceOpen) {
+    while (back > braceOpen && /\s/.test(source[back])) back -= 1;
+    if (back > braceOpen && source[back - 1] === "*" && source[back] === "/") {
+      const open = source.lastIndexOf("/*", back - 2);
+      if (open === -1) return null;
+      back = open - 1;
+      continue;
+    }
+    break;
+  }
+  if (source[back] !== "}") return null;
+  return { braceOpen, braceClose: back };
+}
+
+function buildNamedImportMergeEdit(source, importNode, symbolsToAdd, eol) {
+  const bounds = findNamedImportBraceBounds(source, importNode);
+  if (!bounds) return null;
+  const namedSpecs = importNode.specifiers.filter(
+    (s) => s.type === "ImportSpecifier",
+  );
+  const originalInner = source.slice(bounds.braceOpen + 1, bounds.braceClose);
+  const entries = namedSpecs.map((spec) => ({
+    imported: spec.imported.name ?? spec.imported.value,
+    raw: source.slice(spec.start, spec.end).trim(),
+  }));
+  for (const sym of symbolsToAdd) {
+    entries.push({ imported: sym, raw: sym });
+  }
+  entries.sort((a, b) => compareCodeUnits(a.imported, b.imported));
+  const nextInner = formatImportSpecifiers(
+    originalInner,
+    entries.map((e) => e.raw),
+    eol,
+  );
+  return {
+    start: bounds.braceOpen + 1,
+    end: bounds.braceClose,
+    replacement: nextInner,
+  };
+}
+
+function applyRangeEdits(source, edits) {
+  if (edits.length === 0) return source;
+  const sorted = edits.slice().sort((a, b) => b.start - a.start || b.end - a.end);
+  let out = source;
+  let lastStart = Infinity;
+  for (const edit of sorted) {
+    if (edit.end > lastStart) continue;
+    out = out.slice(0, edit.start) + edit.replacement + out.slice(edit.end);
+    lastStart = edit.start;
+  }
+  return out;
+}
+
+function addPatternNames(pattern, outSet) {
+  if (!pattern) return;
+  switch (pattern.type) {
+    case "Identifier":
+      outSet.add(pattern.name);
+      break;
+    case "ObjectPattern":
+      for (const prop of pattern.properties) {
+        if (prop.type === "ObjectProperty") addPatternNames(prop.value, outSet);
+        else if (prop.type === "RestElement") addPatternNames(prop.argument, outSet);
+      }
+      break;
+    case "ArrayPattern":
+      for (const el of pattern.elements) addPatternNames(el, outSet);
+      break;
+    case "AssignmentPattern":
+      addPatternNames(pattern.left, outSet);
+      break;
+    case "RestElement":
+      addPatternNames(pattern.argument, outSet);
+      break;
+    default:
+      break;
+  }
 }
 
 function compareCodeUnits(a, b) {
@@ -141,46 +316,29 @@ function syncFileIfChanged(srcPath, destPath) {
   return true;
 }
 
-function stripComments(text) {
-  return text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\r\n]*/g, "");
-}
-
 function exportsSymbol(source, symbolName) {
-  const declRe = new RegExp(
-    `\\bexport\\s+(?:async\\s+function|function|class|const|let|var)\\s+${escapeRegExp(symbolName)}\\b`,
-  );
-  if (declRe.test(source)) {
-    return true;
-  }
-
-  const exportBlockRe = /\bexport\s*\{([^}]*)\}/g;
-  for (const match of source.matchAll(exportBlockRe)) {
-    const cleaned = stripComments(match[1]);
-    const items = cleaned
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    for (const item of items) {
-      const parts = item.split(/\s+as\s+/);
-      const exportedName = (parts[1] ?? parts[0]).trim();
-      if (exportedName === symbolName) {
-        return true;
+  const ast = parse(source, PARSE_OPTS);
+  const exports = new Set();
+  for (const node of ast.program.body) {
+    if (node.type !== "ExportNamedDeclaration") continue;
+    if (node.declaration) {
+      const decl = node.declaration;
+      if (decl.type === "VariableDeclaration") {
+        for (const dec of decl.declarations) addPatternNames(dec.id, exports);
+      } else if (decl.id?.name) {
+        exports.add(decl.id.name);
+      }
+    }
+    for (const spec of node.specifiers) {
+      if (
+        spec.type === "ExportSpecifier" ||
+        spec.type === "ExportNamespaceSpecifier"
+      ) {
+        exports.add(spec.exported.name ?? spec.exported.value);
       }
     }
   }
-
-  return false;
-}
-
-function parseImportSpecifiers(rawInner) {
-  return stripComments(rawInner)
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
-
-function importedNameOf(specifier) {
-  return specifier.split(/\s+as\s+/)[0].trim();
+  return exports.has(symbolName);
 }
 
 function formatImportSpecifiers(originalInner, specifiers, eol) {
@@ -288,7 +446,7 @@ function applyOfficialCssSync(moduleDir, officialDir, track, syncFromOfficial) {
   };
 }
 
-function applyPillStateIgnore(moduleDir) {
+function applyPillStateIgnore(moduleDir, bundleCache) {
   const bundlePath = path.join(moduleDir, "js", "Bundle.js");
   if (!fs.existsSync(bundlePath)) {
     return {
@@ -298,12 +456,24 @@ function applyPillStateIgnore(moduleDir) {
     };
   }
 
-  const bundleText = fs.readFileSync(bundlePath, "utf8");
-  const matches = [...bundleText.matchAll(FILTER_CONSTANTS_IMPORT_RE)];
+  const { text: bundleText, analysis } = loadBundleAnalysis(
+    bundlePath,
+    bundleCache,
+  );
+  const filterImports = analysis.imports.filter(
+    (node) =>
+      node.source.value === "./5et/filter/filter-constants.js" &&
+      node.specifiers.some((s) => s.type === "ImportSpecifier"),
+  );
 
-  for (const match of matches) {
-    const specs = parseImportSpecifiers(match[2]);
-    if (specs.some((spec) => importedNameOf(spec) === PILL_SYMBOL)) {
+  for (const node of filterImports) {
+    if (
+      node.specifiers.some(
+        (s) =>
+          s.type === "ImportSpecifier" &&
+          (s.imported.name ?? s.imported.value) === PILL_SYMBOL,
+      )
+    ) {
       return {
         id: "pill-state-ignore",
         status: "already-fixed",
@@ -312,8 +482,15 @@ function applyPillStateIgnore(moduleDir) {
     }
   }
 
-  const bodyText = bundleText.replace(IMPORT_STATEMENT_RE, "");
-  if (!new RegExp(`\\b${PILL_SYMBOL}\\b`).test(bodyText)) {
+  if (analysis.topLevelBindings.has(PILL_SYMBOL)) {
+    return {
+      id: "pill-state-ignore",
+      status: "already-fixed",
+      detail: `${PILL_SYMBOL} is already bound at top level in js/Bundle.js.`,
+    };
+  }
+
+  if (!analysis.unresolvedRefs.has(PILL_SYMBOL)) {
     return {
       id: "pill-state-ignore",
       status: "skipped",
@@ -345,27 +522,26 @@ function applyPillStateIgnore(moduleDir) {
     };
   }
 
-  if (matches.length === 0) {
+  if (filterImports.length === 0) {
     throw new Error(
       `js/Bundle.js references ${PILL_SYMBOL} (exported by js/5et/filter/filter-constants.js), but no matching import statement from "./5et/filter/filter-constants.js" was found.`,
     );
   }
 
-  const targetMatch = matches[0];
-  const originalInner = targetMatch[2];
-  const specifiers = parseImportSpecifiers(originalInner);
-  specifiers.push(PILL_SYMBOL);
-  specifiers.sort((a, b) => compareCodeUnits(importedNameOf(a), importedNameOf(b)));
-
   const eol = bundleText.includes("\r\n") ? "\r\n" : "\n";
-  const nextInner = formatImportSpecifiers(originalInner, specifiers, eol);
-  const replacement = `${targetMatch[1]}${nextInner}${targetMatch[3]}`;
-  const updated =
-    bundleText.slice(0, targetMatch.index) +
-    replacement +
-    bundleText.slice(targetMatch.index + targetMatch[0].length);
-
-  fs.writeFileSync(bundlePath, updated, "utf8");
+  const edit = buildNamedImportMergeEdit(
+    bundleText,
+    filterImports[0],
+    [PILL_SYMBOL],
+    eol,
+  );
+  if (!edit) {
+    throw new Error(
+      `Could not locate specifier braces in ./5et/filter/filter-constants.js import in js/Bundle.js.`,
+    );
+  }
+  const updated = applyRangeEdits(bundleText, [edit]);
+  writeBundleText(bundlePath, updated, bundleCache);
   return {
     id: "pill-state-ignore",
     status: "applied",
@@ -475,7 +651,7 @@ function applyOfficialPacksSync(moduleDir, officialDir) {
   };
 }
 
-function applyMissing5etImports(moduleDir) {
+function applyMissing5etImports(moduleDir, bundleCache) {
   const bundlePath = path.join(moduleDir, "js", "Bundle.js");
   if (!fs.existsSync(bundlePath)) {
     return {
@@ -485,27 +661,25 @@ function applyMissing5etImports(moduleDir) {
     };
   }
 
-  let bundleText = fs.readFileSync(bundlePath, "utf8");
+  let { text: bundleText, analysis } = loadBundleAnalysis(
+    bundlePath,
+    bundleCache,
+  );
   const eol = bundleText.includes("\r\n") ? "\r\n" : "\n";
   const jsDir = path.join(moduleDir, "js");
   const added = [];
   const alreadyFixed = [];
   const skipped = [];
+  const mergeByNode = new Map();
   const newLinesToInsert = [];
 
   for (const { symbol, specifier } of MISSING_5ET_IMPORTS) {
-    const bodyNoComments = stripComments(
-      bundleText.replace(IMPORT_STATEMENT_RE, ""),
-    );
-    if (
-      isSymbolImported(bundleText, symbol) ||
-      isSymbolDeclared(bodyNoComments, symbol)
-    ) {
+    if (analysis.topLevelBindings.has(symbol)) {
       alreadyFixed.push(symbol);
       continue;
     }
 
-    if (!new RegExp(`\\b${escapeRegExp(symbol)}\\b`).test(bodyNoComments)) {
+    if (!analysis.unresolvedRefs.has(symbol)) {
       skipped.push(symbol);
       continue;
     }
@@ -519,33 +693,44 @@ function applyMissing5etImports(moduleDir) {
       continue;
     }
 
-    const specImportRe = new RegExp(
-      `(\\bimport\\s*\\{)([^}]*)(\\}\\s*from\\s*(["'])${escapeRegExp(specifier)}\\4[ \\t]*;?)`,
-      "g",
+    const existingNamedImport = analysis.imports.find(
+      (node) =>
+        node.source.value === specifier &&
+        node.specifiers.some((s) => s.type === "ImportSpecifier") &&
+        !node.specifiers.some((s) => s.type === "ImportNamespaceSpecifier"),
     );
-    const existingMatches = [...bundleText.matchAll(specImportRe)];
-    if (existingMatches.length > 0) {
-      const targetMatch = existingMatches[0];
-      const originalInner = targetMatch[2];
-      const specifiers = parseImportSpecifiers(originalInner);
-      specifiers.push(symbol);
-      specifiers.sort((a, b) =>
-        compareCodeUnits(importedNameOf(a), importedNameOf(b)),
-      );
-      const nextInner = formatImportSpecifiers(originalInner, specifiers, eol);
-      const replacement = `${targetMatch[1]}${nextInner}${targetMatch[3]}`;
-      bundleText =
-        bundleText.slice(0, targetMatch.index) +
-        replacement +
-        bundleText.slice(targetMatch.index + targetMatch[0].length);
+    if (existingNamedImport) {
+      const list = mergeByNode.get(existingNamedImport) ?? [];
+      list.push(symbol);
+      mergeByNode.set(existingNamedImport, list);
     } else {
       newLinesToInsert.push(`import {${symbol}} from "${specifier}";`);
     }
     added.push(symbol);
   }
 
+  if (mergeByNode.size > 0) {
+    const edits = [];
+    for (const [node, symbols] of mergeByNode) {
+      const edit = buildNamedImportMergeEdit(bundleText, node, symbols, eol);
+      if (edit) {
+        edits.push(edit);
+      } else {
+        for (const sym of symbols) {
+          newLinesToInsert.push(`import {${sym}} from "${node.source.value}";`);
+        }
+      }
+    }
+    if (edits.length > 0) {
+      bundleText = applyRangeEdits(bundleText, edits);
+      if (newLinesToInsert.length > 0) {
+        analysis = analyzeBundleAst(bundleText);
+      }
+    }
+  }
+
   if (newLinesToInsert.length > 0) {
-    const insertIdx = findImportInsertionIndex(bundleText, eol);
+    const insertIdx = findImportInsertionIndex(analysis.imports, bundleText);
     if (insertIdx === -1) {
       bundleText = `${newLinesToInsert.join(eol)}${eol}${bundleText}`;
     } else {
@@ -557,7 +742,7 @@ function applyMissing5etImports(moduleDir) {
   }
 
   if (added.length > 0) {
-    fs.writeFileSync(bundlePath, bundleText, "utf8");
+    writeBundleText(bundlePath, bundleText, bundleCache);
     return {
       id: "missing-5et-imports",
       status: "applied",
@@ -578,7 +763,7 @@ function applyMissing5etImports(moduleDir) {
   };
 }
 
-function applyLootgenDropImg(moduleDir) {
+function applyLootgenDropImg(moduleDir, bundleCache) {
   const bundlePath = path.join(moduleDir, "js", "Bundle.js");
   if (!fs.existsSync(bundlePath)) {
     return {
@@ -588,9 +773,11 @@ function applyLootgenDropImg(moduleDir) {
     };
   }
 
-  const bundleText = fs.readFileSync(bundlePath, "utf8");
-  const noComments = stripComments(bundleText);
-  if (/\b(?:const|let|var)\s+_IMG\b/.test(noComments)) {
+  const { text: bundleText, analysis } = loadBundleAnalysis(
+    bundlePath,
+    bundleCache,
+  );
+  if (analysis.topLevelBindings.has("_IMG")) {
     return {
       id: "lootgen-drop-img",
       status: "already-fixed",
@@ -598,10 +785,7 @@ function applyLootgenDropImg(moduleDir) {
     };
   }
 
-  const bodyNoComments = stripComments(
-    bundleText.replace(IMPORT_STATEMENT_RE, ""),
-  );
-  if (!/\b_IMG\b/.test(bodyNoComments)) {
+  if (!analysis.unresolvedRefs.has("_IMG")) {
     return {
       id: "lootgen-drop-img",
       status: "skipped",
@@ -610,15 +794,22 @@ function applyLootgenDropImg(moduleDir) {
   }
 
   const eol = bundleText.includes("\r\n") ? "\r\n" : "\n";
-  const classMatch = bundleText.match(/^class\s+LootGenOutputFvtt\b/m);
+  const classNode = analysis.ast.program.body.find((rawNode) => {
+    const node =
+      rawNode.type === "ExportNamedDeclaration" && rawNode.declaration
+        ? rawNode.declaration
+        : rawNode;
+    return node.type === "ClassDeclaration" && node.id?.name === "LootGenOutputFvtt";
+  });
+
   let updated;
-  if (classMatch && classMatch.index !== undefined) {
+  if (classNode && typeof classNode.start === "number") {
     updated =
-      bundleText.slice(0, classMatch.index) +
+      bundleText.slice(0, classNode.start) +
       `${LOOTGEN_IMG_DECL}${eol}${eol}` +
-      bundleText.slice(classMatch.index);
+      bundleText.slice(classNode.start);
   } else {
-    const insertIdx = findImportInsertionIndex(bundleText, eol);
+    const insertIdx = findImportInsertionIndex(analysis.imports, bundleText);
     if (insertIdx === -1) {
       updated = `${LOOTGEN_IMG_DECL}${eol}${bundleText}`;
     } else {
@@ -629,7 +820,7 @@ function applyLootgenDropImg(moduleDir) {
     }
   }
 
-  fs.writeFileSync(bundlePath, updated, "utf8");
+  writeBundleText(bundlePath, updated, bundleCache);
   return {
     id: "lootgen-drop-img",
     status: "applied",
@@ -798,13 +989,14 @@ export async function applyPatches({
     throw new Error(`Invalid repo value: "${repo}"`);
   }
 
+  const bundleCache = { path: null, text: null, analysis: null };
   const patches = [
     applyOverlayCopy(moduleDir, overlayDir),
     applyOfficialCssSync(moduleDir, officialDir, track, syncFromOfficial),
     applyOfficialPacksSync(moduleDir, officialDir),
-    applyPillStateIgnore(moduleDir),
-    applyMissing5etImports(moduleDir),
-    applyLootgenDropImg(moduleDir),
+    applyPillStateIgnore(moduleDir, bundleCache),
+    applyMissing5etImports(moduleDir, bundleCache),
+    applyLootgenDropImg(moduleDir, bundleCache),
     applyRenderHullQuote(moduleDir),
     applyModuleManifest({
       moduleDir,

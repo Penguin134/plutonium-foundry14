@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createZip } from "../scripts/lib/archive.mjs";
@@ -448,6 +449,98 @@ test("ignores standard Web-platform globals in unresolved-diff while still catch
   assert.match(unresolvedDetail, /\broleToCn\b/);
   assert.doesNotMatch(unresolvedDetail, /\bTextEncoder\b/);
   assert.doesNotMatch(unresolvedDetail, /\bTextDecoder\b/);
+});
+
+function writeStoredZip(zipPath, entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+  for (const { name, data } of entries) {
+    const nameBuf = Buffer.from(name, "utf8");
+    const dataBuf = Buffer.isBuffer(data) ? data : Buffer.from(data, "utf8");
+    const crc = zlib.crc32(dataBuf) >>> 0;
+
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(0x0800, 6);
+    lfh.writeUInt16LE(0, 8);
+    lfh.writeUInt16LE(0, 10);
+    lfh.writeUInt16LE(0, 12);
+    lfh.writeUInt32LE(crc, 14);
+    lfh.writeUInt32LE(dataBuf.length, 18);
+    lfh.writeUInt32LE(dataBuf.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    lfh.writeUInt16LE(0, 28);
+    localParts.push(lfh, nameBuf, dataBuf);
+
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE(20, 4);
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt16LE(0x0800, 8);
+    cdh.writeUInt16LE(0, 10);
+    cdh.writeUInt16LE(0, 12);
+    cdh.writeUInt16LE(0, 14);
+    cdh.writeUInt32LE(crc, 16);
+    cdh.writeUInt32LE(dataBuf.length, 20);
+    cdh.writeUInt32LE(dataBuf.length, 24);
+    cdh.writeUInt16LE(nameBuf.length, 28);
+    cdh.writeUInt16LE(0, 30);
+    cdh.writeUInt16LE(0, 32);
+    cdh.writeUInt16LE(0, 34);
+    cdh.writeUInt16LE(0, 36);
+    cdh.writeUInt32LE(0, 38);
+    cdh.writeUInt32LE(offset, 42);
+    centralParts.push(cdh, nameBuf);
+
+    offset += lfh.length + nameBuf.length + dataBuf.length;
+  }
+
+  const centralBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  fs.mkdirSync(path.dirname(zipPath), { recursive: true });
+  fs.writeFileSync(zipPath, Buffer.concat([...localParts, centralBuf, eocd]));
+}
+
+test("fails when search/index-foundry.json object has empty x array", async (t) => {
+  const fixture = buildValidFixture(t);
+  writeFile(
+    path.join(fixture.moduleDir, "search", "index-foundry.json"),
+    JSON.stringify({ x: [], m: {} }),
+  );
+  await packZip(fixture);
+
+  const res = await verifyBuild(baseOpts(fixture));
+  assert.equal(res.ok, false);
+  assert.equal(getCheck(res, "search-index").ok, false);
+  assert.match(getCheck(res, "search-index").detail, /empty/i);
+});
+
+test("fails when zip contains a path-traversal '..' entry segment", async (t) => {
+  const fixture = buildValidFixture(t);
+  const manifestBytes = fs.readFileSync(path.join(fixture.moduleDir, "module.json"));
+  writeStoredZip(fixture.zipPath, [
+    { name: "plutonium-cn/module.json", data: manifestBytes },
+    { name: "plutonium-cn/../evil.js", data: "export default 1;\n" },
+  ]);
+
+  const res = await verifyBuild(baseOpts(fixture));
+  assert.equal(res.ok, false);
+  assert.equal(getCheck(res, "zip-archive").ok, false);
+  assert.ok(
+    res.errors.some((e) => e.includes("path-traversal")),
+    `Expected path-traversal error, got: ${res.errors.join(" | ")}`,
+  );
 });
 
 test("CLI exits 0 on valid build and 1 on failing build", async (t) => {

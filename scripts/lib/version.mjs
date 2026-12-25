@@ -34,7 +34,9 @@ export function isNewerVersion(v1, v0) {
 }
 
 export function validateReleaseVersion(version, track) {
-  const pattern = TRACK_PATTERNS[track];
+  const pattern = Object.hasOwn(TRACK_PATTERNS, track)
+    ? TRACK_PATTERNS[track]
+    : undefined;
   if (!pattern) {
     return {
       ok: false,

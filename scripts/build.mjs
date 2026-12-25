@@ -129,6 +129,13 @@ function findMirrorRoot(extractDir) {
   return candidates[0].dir;
 }
 
+function requireRepoField(value, label) {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error(`Missing or invalid ${label} in config`);
+  }
+  return value.trim();
+}
+
 function buildMirrorArchiveUrl(mirrorRepo, mirrorRef) {
   if (/^[0-9a-f]{40}$/i.test(mirrorRef)) {
     return `https://github.com/${mirrorRepo}/archive/${mirrorRef}.tar.gz`;
@@ -266,6 +273,14 @@ async function executeBuild({
   let portReportPath = null;
 
   if (effectiveTrack === "official-port") {
+    const officialRepo = requireRepoField(
+      config.official?.repo,
+      "config.official.repo",
+    );
+    const communityRepo = requireRepoField(
+      config.community?.repo,
+      "config.community.repo",
+    );
     if (!effectiveOfficialTag) {
       throw new Error("Missing official tag (config.official.tag or --official-tag)");
     }
@@ -284,16 +299,22 @@ async function executeBuild({
         "Missing mirror ref or directory (config.portFallback.mirrorRef, --mirror-ref, or --mirror-dir)",
       );
     }
+    const mirrorRepo = mirrorDir
+      ? null
+      : requireRepoField(
+          config.portFallback?.mirrorRepo,
+          "config.portFallback.mirrorRepo",
+        );
 
     const { portOfficial } = await import("./port-official.mjs");
     if (typeof portOfficial !== "function") {
       throw new Error("scripts/port-official.mjs does not export portOfficial");
     }
 
-    const officialUrl = `https://github.com/${config.official.repo}/releases/download/${effectiveOfficialTag}/${config.official.asset}`;
-    const officialManifestUrl = `https://github.com/${config.official.repo}/releases/download/${effectiveOfficialTag}/${config.official.manifestAsset}`;
-    const refCommunityUrl = `https://github.com/${config.community.repo}/releases/download/${effectiveRefCommunityTag}/${config.community.asset}`;
-    const refOfficialUrl = `https://github.com/${config.official.repo}/releases/download/${effectiveRefOfficialTag}/${config.official.asset}`;
+    const officialUrl = `https://github.com/${officialRepo}/releases/download/${effectiveOfficialTag}/${config.official.asset}`;
+    const officialManifestUrl = `https://github.com/${officialRepo}/releases/download/${effectiveOfficialTag}/${config.official.manifestAsset}`;
+    const refCommunityUrl = `https://github.com/${communityRepo}/releases/download/${effectiveRefCommunityTag}/${config.community.asset}`;
+    const refOfficialUrl = `https://github.com/${officialRepo}/releases/download/${effectiveRefOfficialTag}/${config.official.asset}`;
 
     const safeOfficialTag = sanitizePathSegment(effectiveOfficialTag);
     const safeRefCommunityTag = sanitizePathSegment(effectiveRefCommunityTag);
@@ -375,7 +396,7 @@ async function executeBuild({
     } else {
       const safeMirrorRef = sanitizePathSegment(effectiveMirrorRef);
       const mirrorUrl = buildMirrorArchiveUrl(
-        config.portFallback.mirrorRepo,
+        mirrorRepo,
         effectiveMirrorRef,
       );
       const mirrorTarGzPath = path.join(
@@ -414,6 +435,14 @@ async function executeBuild({
       "utf8",
     );
   } else {
+    const officialRepo = requireRepoField(
+      config.official?.repo,
+      "config.official.repo",
+    );
+    const communityRepo = requireRepoField(
+      config.community?.repo,
+      "config.community.repo",
+    );
     if (!effectiveCommunityTag) {
       throw new Error("Missing community tag (config.community.tag or --community-tag)");
     }
@@ -421,9 +450,9 @@ async function executeBuild({
       throw new Error("Missing official tag (config.official.tag or --official-tag)");
     }
 
-    const communityUrl = `https://github.com/${config.community.repo}/releases/download/${effectiveCommunityTag}/${config.community.asset}`;
-    const officialUrl = `https://github.com/${config.official.repo}/releases/download/${effectiveOfficialTag}/${config.official.asset}`;
-    const officialManifestUrl = `https://github.com/${config.official.repo}/releases/download/${effectiveOfficialTag}/${config.official.manifestAsset}`;
+    const communityUrl = `https://github.com/${communityRepo}/releases/download/${effectiveCommunityTag}/${config.community.asset}`;
+    const officialUrl = `https://github.com/${officialRepo}/releases/download/${effectiveOfficialTag}/${config.official.asset}`;
+    const officialManifestUrl = `https://github.com/${officialRepo}/releases/download/${effectiveOfficialTag}/${config.official.manifestAsset}`;
 
     const safeCommunityTag = sanitizePathSegment(effectiveCommunityTag);
     const safeOfficialTag = sanitizePathSegment(effectiveOfficialTag);
@@ -474,6 +503,7 @@ async function executeBuild({
     officialRoot = findModuleRoot(officialExtractDir, "plutonium");
 
     fs.mkdirSync(absDistDir, { recursive: true });
+    fs.rmSync(path.join(absDistDir, "port-report.json"), { force: true });
     resetDir(moduleDir);
     fs.cpSync(communityRoot, moduleDir, { recursive: true, force: true });
   }

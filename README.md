@@ -77,7 +77,7 @@ npm run build
 git add upstream.json
 git commit -m "chore(release): bump upstream.json to 2.20.7.cn.1.2"
 git tag v2.20.7.cn.1.2
-git push origin main --tags
+git push origin main v2.20.7.cn.1.2
 ```
 
 ### 方式二：GitHub Actions 手动 `workflow_dispatch`

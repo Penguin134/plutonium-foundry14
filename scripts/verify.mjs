@@ -804,6 +804,16 @@ function checkSearchIndex({ moduleDir }) {
   }
 
   if (data !== null && typeof data === "object") {
+    if (Array.isArray(data.x)) {
+      if (data.x.length === 0) {
+        const msg = "search/index-foundry.json x array is empty";
+        return { check: { name, ok: false, detail: msg }, errors: [`[${name}] ${msg}`] };
+      }
+      return {
+        check: { name, ok: true, detail: `valid JSON object (${data.x.length} entries)` },
+        errors: [],
+      };
+    }
     const keyCount = Object.keys(data).length;
     if (keyCount === 0) {
       const msg = "search/index-foundry.json object is empty";
@@ -849,6 +859,7 @@ async function checkZipArchive({ moduleDir, zipPath }) {
   const badRoot = [];
   const backslashes = [];
   const nodeModules = [];
+  const traversal = [];
   for (const entry of entries) {
     if (entry.includes("\\")) {
       backslashes.push(entry);
@@ -856,8 +867,12 @@ async function checkZipArchive({ moduleDir, zipPath }) {
     if (!entry.startsWith(ZIP_ROOT_PREFIX)) {
       badRoot.push(entry);
     }
-    if (entry.split("/").includes("node_modules")) {
+    const segments = entry.split(/[\\/]/);
+    if (segments.includes("node_modules")) {
       nodeModules.push(entry);
+    }
+    if (segments.includes("..")) {
+      traversal.push(entry);
     }
   }
 
@@ -869,6 +884,11 @@ async function checkZipArchive({ moduleDir, zipPath }) {
   if (badRoot.length > 0) {
     errs.push(
       `found ${badRoot.length} entr(ies) outside "${ZIP_ROOT_PREFIX}" (sample: ${badRoot.slice(0, 3).join(", ")})`,
+    );
+  }
+  if (traversal.length > 0) {
+    errs.push(
+      `found ${traversal.length} entr(ies) with path-traversal segment ".." (sample: ${traversal.slice(0, 3).join(", ")})`,
     );
   }
   if (nodeModules.length > 0) {

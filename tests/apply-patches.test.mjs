@@ -687,3 +687,103 @@ test("applyPatches keeps legacy packs/macros.db when module.json still reference
   assert.equal(fs.existsSync(path.join(moduleDir, "packs", "macros", "CURRENT")), true);
   assert.equal(fs.existsSync(path.join(moduleDir, "packs", "macros.db")), true);
 });
+
+test("applyPatches uses AST scanning so regex /* literal does not swallow missing imports or PILL_STATE__IGNORE", async (t) => {
+  const rootDir = makeTempDir(t);
+  const { moduleDir } = createCommunityFixture(rootDir);
+
+  writeFile(
+    path.join(moduleDir, "js", "5et", "utils-brew", "utils-brew-registry.js"),
+    "export class BrewUtilRegistry {}\n",
+  );
+  writeFile(
+    path.join(moduleDir, "js", "Bundle.js"),
+    [
+      'import {EVNT_VALCHANGE} from "./5et/filter/filter-constants.js";',
+      'export function normalizeUrl(url) { return url.replace(/^(.*?)\\/*$/, "$1/"); }',
+      "export function demo(state) {",
+      "\tif (state === PILL_STATE__IGNORE) return [EVNT_VALCHANGE, BrewUtilRegistry];",
+      "\treturn null;",
+      "}",
+      'export function closeMarker() { return "/* not a comment */"; }',
+      "",
+    ].join("\n"),
+  );
+
+  const report = await applyPatches({
+    moduleDir,
+    overlayDir: OVERLAY_DIR,
+    repo: REPO_SLUG,
+    releaseVersion: "2.20.7.cn.1.1",
+    track: "community",
+  });
+
+  assert.equal(getPatchStatus(report, "pill-state-ignore"), "applied");
+  assert.equal(getPatchStatus(report, "missing-5et-imports"), "applied");
+  const patched = fs.readFileSync(path.join(moduleDir, "js", "Bundle.js"), "utf8");
+  assert.ok(
+    patched.includes(
+      'import {EVNT_VALCHANGE, PILL_STATE__IGNORE} from "./5et/filter/filter-constants.js";',
+    ),
+  );
+  assert.ok(
+    patched.includes(
+      'import {BrewUtilRegistry} from "./5et/utils-brew/utils-brew-registry.js";',
+    ),
+  );
+});
+
+test("applyPatches AST lootgen-drop-img skips this._IMG and comment-only refs, and still inserts top-level _IMG when shadowed locally", async (t) => {
+  const rootDir = makeTempDir(t);
+  const { moduleDir } = createCommunityFixture(rootDir);
+
+  // Case 1: Only this._IMG and comment-only PILL_STATE__IGNORE -> both skipped.
+  writeFile(
+    path.join(moduleDir, "js", "Bundle.js"),
+    [
+      'import {EVNT_VALCHANGE} from "./5et/filter/filter-constants.js";',
+      "// PILL_STATE__IGNORE should be ignored in comments",
+      "export class Box { getImg() { return [this._IMG, EVNT_VALCHANGE]; } }",
+      "",
+    ].join("\n"),
+  );
+
+  const skipReport = await applyPatches({
+    moduleDir,
+    overlayDir: OVERLAY_DIR,
+    repo: REPO_SLUG,
+    releaseVersion: "2.20.7.cn.1.1",
+    track: "community",
+  });
+  assert.equal(getPatchStatus(skipReport, "pill-state-ignore"), "skipped");
+  assert.equal(getPatchStatus(skipReport, "lootgen-drop-img"), "skipped");
+  const skippedBundle = fs.readFileSync(path.join(moduleDir, "js", "Bundle.js"), "utf8");
+  assert.equal(skippedBundle.includes("const _IMG ="), false);
+
+  // Case 2: Unrelated function-local const _IMG alongside unresolved top-level _IMG reference -> still inserts top-level const _IMG.
+  writeFile(
+    path.join(moduleDir, "js", "Bundle.js"),
+    [
+      'export function unrelated() { const _IMG = "x"; return _IMG; }',
+      "class LootGenOutputFvtt {",
+      "\tstatic icon() { return { src: _IMG }; }",
+      "}",
+      "export { LootGenOutputFvtt };",
+      "",
+    ].join("\n"),
+  );
+
+  const insertReport = await applyPatches({
+    moduleDir,
+    overlayDir: OVERLAY_DIR,
+    repo: REPO_SLUG,
+    releaseVersion: "2.20.7.cn.1.1",
+    track: "community",
+  });
+  assert.equal(getPatchStatus(insertReport, "lootgen-drop-img"), "applied");
+  const insertedBundle = fs.readFileSync(path.join(moduleDir, "js", "Bundle.js"), "utf8");
+  const imgDecl = 'const _IMG = "icons/containers/chest/chest-worn-oak-tan.webp";';
+  const imgIdx = insertedBundle.indexOf(imgDecl);
+  const classIdx = insertedBundle.indexOf("class LootGenOutputFvtt");
+  assert.ok(imgIdx !== -1 && classIdx !== -1 && imgIdx < classIdx);
+});
