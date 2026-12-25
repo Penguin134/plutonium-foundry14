@@ -102,3 +102,32 @@ test("fetchJsonCached parses and caches JSON responses", async (t) => {
   assert.deepEqual(data2, { id: "plutonium-cn", hit: 1 });
   assert.equal(hits, 1);
 });
+
+test("fetchJsonCached removes poisoned cache on malformed JSON so subsequent fetch succeeds", async (t) => {
+  const tmp = makeTempDir("pf14-fetch-badjson-");
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  let hits = 0;
+  const { server, baseUrl } = await startServer((req, res) => {
+    hits += 1;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (hits === 1) {
+      res.end("{truncated");
+      return;
+    }
+    res.end(JSON.stringify({ id: "plutonium-cn", recovered: true }));
+  });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const cacheFile = path.join(tmp, "bad.json");
+  await assert.rejects(
+    () => fetchJsonCached(`${baseUrl}/module.json`, cacheFile),
+    SyntaxError,
+  );
+  assert.equal(fs.existsSync(cacheFile), false);
+
+  const recovered = await fetchJsonCached(`${baseUrl}/module.json`, cacheFile);
+  assert.deepEqual(recovered, { id: "plutonium-cn", recovered: true });
+  assert.equal(hits, 2);
+  assert.equal(fs.existsSync(cacheFile), true);
+});

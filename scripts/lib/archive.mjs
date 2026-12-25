@@ -45,12 +45,18 @@ export async function createZip(sourceDir, rootFolderName, outZipPath) {
   }
 
   const absSource = path.resolve(sourceDir);
-  const absOut = path.resolve(outZipPath);
-  fs.mkdirSync(path.dirname(absOut), { recursive: true });
-  if (fs.existsSync(absOut)) {
-    fs.unlinkSync(absOut);
+  if (!fs.statSync(absSource).isDirectory()) {
+    throw new Error(`Source path is not a directory: "${absSource}"`);
   }
 
+  const absOut = path.resolve(outZipPath);
+  const outDir = path.dirname(absOut);
+  fs.mkdirSync(outDir, { recursive: true });
+
+  const tmpZipPath = path.join(
+    outDir,
+    `.${path.basename(absOut)}.${process.pid}.${Date.now()}.tmp.zip`,
+  );
   const tempParent = fs.mkdtempSync(path.join(os.tmpdir(), "pf14-zip-"));
   try {
     const stagedDir = path.join(tempParent, rootFolderName);
@@ -59,16 +65,20 @@ export async function createZip(sourceDir, rootFolderName, outZipPath) {
     if (IS_WIN) {
       await execFileAsync(
         TAR_BIN,
-        ["--format=zip", "-cf", absOut, "-C", tempParent, rootFolderName],
+        ["--format=zip", "-cf", tmpZipPath, "-C", tempParent, rootFolderName],
         { maxBuffer: MAX_BUFFER },
       );
     } else {
-      await execFileAsync("zip", ["-qr", absOut, rootFolderName], {
+      await execFileAsync("zip", ["-qr", tmpZipPath, rootFolderName], {
         cwd: tempParent,
         maxBuffer: MAX_BUFFER,
       });
     }
+    fs.renameSync(tmpZipPath, absOut);
   } finally {
+    if (fs.existsSync(tmpZipPath)) {
+      fs.unlinkSync(tmpZipPath);
+    }
     fs.rmSync(tempParent, { recursive: true, force: true });
   }
 }

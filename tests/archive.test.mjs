@@ -92,3 +92,21 @@ test("extractTarGz round-trips nested files created by tar -czf", async (t) => {
     payload,
   );
 });
+
+test("createZip preserves pre-existing outZipPath when sourceDir is missing or not a directory", async (t) => {
+  const tmp = makeTempDir("pf14-zip-preserve-");
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const existingZip = path.join(tmp, "plutonium-cn.zip");
+  const sentinel = Buffer.from("existing-archive-bytes");
+  fs.writeFileSync(existingZip, sentinel);
+
+  const missingDir = path.join(tmp, "does-not-exist");
+  await assert.rejects(() => createZip(missingDir, "plutonium-cn", existingZip));
+  assert.deepEqual(fs.readFileSync(existingZip), sentinel);
+
+  const regularFile = path.join(tmp, "not-a-dir.txt");
+  fs.writeFileSync(regularFile, "hello", "utf8");
+  await assert.rejects(() => createZip(regularFile, "plutonium-cn", existingZip));
+  assert.deepEqual(fs.readFileSync(existingZip), sentinel);
+});

@@ -12,6 +12,9 @@
     "verify": "node scripts/verify.mjs",
     "install:local": "node scripts/install-local.mjs"
   },
+  "engines": {
+    "node": ">=22.18.0"
+  },
   "devDependencies": {
     "@babel/parser": "^8.1.9",
     "@babel/traverse": "^8.1.8"

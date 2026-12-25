@@ -66,5 +66,12 @@ export async function downloadCached(
 
 export async function fetchJsonCached(url, cacheFilePath, opts) {
   const filePath = await downloadCached(url, cacheFilePath, opts);
-  return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  try {
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch (err) {
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+    throw err;
+  }
 }
