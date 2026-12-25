@@ -9,6 +9,7 @@ import {
   extractEqualGapPairs,
   buildDictionaries,
   extractInsertedBlocks,
+  extractCjkReplacementBlocks,
   discoverExternalizedSpans,
   parseTopLevelSymbols,
   stripBundleSuffix,
@@ -339,6 +340,38 @@ function applyRangeEdits(source, edits) {
     lastStart = edit.start;
   }
   return out;
+}
+
+function extractErasedAliasRewrites(line) {
+  const rewrites = [];
+  let ast;
+  try {
+    ast = parse(line, PARSE_OPTS);
+  } catch {
+    return rewrites;
+  }
+  for (const node of ast.program.body) {
+    if (node.type !== "VariableDeclaration") continue;
+    for (const dec of node.declarations) {
+      if (dec.id?.type !== "ObjectPattern") continue;
+      for (const prop of dec.id.properties) {
+        if (
+          prop.type !== "ObjectProperty" ||
+          prop.computed ||
+          prop.key?.type !== "Identifier" ||
+          prop.value?.type !== "Identifier"
+        ) {
+          continue;
+        }
+        const from = prop.value.name;
+        const to = prop.key.name;
+        if (from !== to && stripBundleSuffix(from) === to) {
+          rewrites.push({ from, to });
+        }
+      }
+    }
+  }
+  return rewrites;
 }
 
 function applySuffixedRewritesAst(source, rewriteMap) {
@@ -1001,15 +1034,25 @@ export async function regenerateSearchIndexIsolated({ moduleDir, cacheDir }) {
         "utf8",
       );
     }
-    execFileSync(
-      "npm",
-      ["install", "--no-audit", "--no-fund", "5etools-utils", "commander"],
-      {
-        cwd: toolsDir,
-        shell: process.platform === "win32",
-        stdio: "pipe",
-      },
-    );
+    if (process.platform === "win32") {
+      execFileSync(
+        "cmd.exe",
+        ["/d", "/s", "/c", "npm install --no-audit --no-fund 5etools-utils commander"],
+        {
+          cwd: toolsDir,
+          stdio: "pipe",
+        },
+      );
+    } else {
+      execFileSync(
+        "npm",
+        ["install", "--no-audit", "--no-fund", "5etools-utils", "commander"],
+        {
+          cwd: toolsDir,
+          stdio: "pipe",
+        },
+      );
+    }
   }
 
   const stagingDir = path.join(absCacheDir, "search-index-run");
@@ -1023,7 +1066,7 @@ export async function regenerateSearchIndexIsolated({ moduleDir, cacheDir }) {
   resetDir(stagingDir);
 
   try {
-    for (const rel of ["data", "node", "package.json"]) {
+    for (const rel of ["data", path.join("js", "5et"), "node", "package.json"]) {
       const src = path.join(absModuleDir, rel);
       if (fs.existsSync(src)) {
         fs.cpSync(src, path.join(stagingDir, rel), {
@@ -1106,6 +1149,7 @@ export async function regenerateSearchIndexIsolated({ moduleDir, cacheDir }) {
  *   externalizedSpansTotal: number,
  *   suffixedRewritesApplied: number,
  *   insertedBlocksApplied: number,
+ *   cjkBlocksApplied: number,
  *   lineTranslationsApplied: number,
  *   codeChangesApplied: number,
  *   stringFallbackApplied: number,
@@ -1160,6 +1204,11 @@ export async function portOfficial({
   );
   const { lineDict, codeChanges, stringDict } = buildDictionaries(equalGapPairs);
   const insertedBlocks = extractInsertedBlocks(
+    refOffLines,
+    refCnLines,
+    alignRefToCn.gaps,
+  );
+  const cjkBlocks = extractCjkReplacementBlocks(
     refOffLines,
     refCnLines,
     alignRefToCn.gaps,
@@ -1445,17 +1494,24 @@ export async function portOfficial({
 
   // Apply position-projected code changes + overrides.codeChanges.
   let codeChangesApplied = 0;
-  const replaceWithIndent = (idx, replacementTrimmed) => {
+  let suffixedRewritesApplied = suffixedResult.count;
+  const erasedAliasRewrites = new Map();
+  const replaceWithIndent = (idx, replacementTrimmed, sourceText) => {
     const indent = newOffLines[idx].match(/^[ \t]*/)?.[0] ?? "";
     workingLines[idx] = `${indent}${replacementTrimmed}`;
     modifiedByCodeChange[idx] = 1;
     codeChangesApplied += 1;
+    if (replacementTrimmed === "" && sourceText) {
+      for (const { from, to } of extractErasedAliasRewrites(sourceText)) {
+        erasedAliasRewrites.set(from, to);
+      }
+    }
   };
 
   for (const ov of overrides.codeChanges) {
     const a = String(ov.a ?? ov.from ?? "").trim();
     const b = String(ov.b ?? ov.to ?? "").trim();
-    if (!a || !b) continue;
+    if (!a || b === a) continue;
     if (typeof ov.refLine === "number") {
       const approx = projection.projectLine(ov.refLine);
       const lo = Math.max(0, approx - 30);
@@ -1466,17 +1522,17 @@ export async function portOfficial({
           if (hit === -1 || Math.abs(i - approx) < Math.abs(hit - approx)) hit = i;
         }
       }
-      if (hit !== -1) replaceWithIndent(hit, b);
+      if (hit !== -1) replaceWithIndent(hit, b, a);
     } else if (ov.all) {
       for (let i = 0; i < newOffLines.length; i += 1) {
         if (!deletedMask[i] && !modifiedByCodeChange[i] && newOffLines[i].trim() === a) {
-          replaceWithIndent(i, b);
+          replaceWithIndent(i, b, a);
         }
       }
     } else if (retainedFreq.get(a) === 1) {
       const idx = retainedFirstIdx.get(a);
       if (idx !== undefined && !deletedMask[idx] && !modifiedByCodeChange[idx]) {
-        replaceWithIndent(idx, b);
+        replaceWithIndent(idx, b, a);
       }
     }
   }
@@ -1518,8 +1574,98 @@ export async function portOfficial({
       }
     }
     if (hit !== -1 && workingLines[hit].trim() !== change.b) {
-      replaceWithIndent(hit, change.b);
+      replaceWithIndent(hit, change.b, change.a);
     }
+  }
+
+  // Rewrite unbound references to any bundle-suffixed destructuring aliases erased by codeChanges
+  // (e.g. hoisted `const {ApplicationV2, HandlebarsApplicationMixin} = foundry.applications.api;`).
+  if (erasedAliasRewrites.size > 0) {
+    const erasedResult = applySuffixedRewritesAst(
+      workingLines.join("\n"),
+      erasedAliasRewrites,
+    );
+    const rewrittenLines = erasedResult.code.split("\n");
+    if (rewrittenLines.length === workingLines.length) {
+      for (let i = 0; i < workingLines.length; i += 1) {
+        workingLines[i] = rewrittenLines[i];
+      }
+      suffixedRewritesApplied += erasedResult.count;
+    }
+  }
+
+  // Apply bounded unequal-gap CJK replacement blocks (exact verbatim match + anchor).
+  let cjkBlocksApplied = 0;
+  for (const block of cjkBlocks) {
+    const replaceLen = block.replaceLines.length;
+    const approx = projection.projectLine(block.refLine);
+    const { newLo, newHi } = projection.projectRange(
+      block.refLine,
+      block.refEndLine,
+    );
+    const winLo = Math.max(0, Math.min(newLo, approx - 40));
+    const winHi = Math.min(newOffLines.length, Math.max(newHi, approx + 40));
+
+    let chosenPos = -1;
+    let bestScore = -1;
+    let bestDist = Infinity;
+
+    for (let pos = winLo; pos <= winHi; pos += 1) {
+      if (pos + replaceLen > newOffLines.length) break;
+      let matchesReplace = true;
+      for (let k = 0; k < replaceLen; k += 1) {
+        const idx = pos + k;
+        if (
+          deletedMask[idx] ||
+          modifiedByCodeChange[idx] ||
+          replacedLineRanges.has(idx) ||
+          newOffLines[idx].trim() !== block.replaceLines[k].trim()
+        ) {
+          matchesReplace = false;
+          break;
+        }
+      }
+      if (!matchesReplace) continue;
+
+      const prevIdx = findNearestNonEmptyIndex(newOffLines, pos - 1, -1, deletedMask);
+      const nextIdx = findNearestNonEmptyIndex(
+        newOffLines,
+        pos + replaceLen,
+        1,
+        deletedMask,
+      );
+      const prevMatches =
+        Boolean(block.anchorBefore) &&
+        prevIdx !== -1 &&
+        newOffLines[prevIdx].trim() === block.anchorBefore;
+      const nextMatches =
+        Boolean(block.anchorAfter) &&
+        nextIdx !== -1 &&
+        newOffLines[nextIdx].trim() === block.anchorAfter;
+
+      let score = 0;
+      if (prevMatches && nextMatches) score = 3;
+      else if (prevMatches) score = 2;
+      else if (nextMatches) score = 1;
+      if (score === 0) continue;
+
+      const dist = Math.abs(pos - approx);
+      if (score > bestScore || (score === bestScore && dist < bestDist)) {
+        bestScore = score;
+        bestDist = dist;
+        chosenPos = pos;
+      }
+    }
+
+    if (chosenPos === -1) continue;
+    for (let k = 0; k < replaceLen; k += 1) {
+      replacedLineRanges.add(chosenPos + k);
+      modifiedByCodeChange[chosenPos + k] = 1;
+    }
+    const list = prefixes.get(chosenPos) ?? [];
+    list.push(...block.lines);
+    prefixes.set(chosenPos, list);
+    cjkBlocksApplied += 1;
   }
 
   // Apply exact line translations to retained lines not replaced by codeChanges.
@@ -1590,8 +1736,9 @@ export async function portOfficial({
   return {
     externalizedSpansMatched,
     externalizedSpansTotal: activeSpans.length,
-    suffixedRewritesApplied: suffixedResult.count,
+    suffixedRewritesApplied,
     insertedBlocksApplied,
+    cjkBlocksApplied,
     lineTranslationsApplied,
     codeChangesApplied,
     stringFallbackApplied: stringFallbackResult.count,

@@ -7,6 +7,7 @@ import {
   skeleton,
   buildDictionaries,
   extractInsertedBlocks,
+  extractCjkReplacementBlocks,
   discoverExternalizedSpans,
 } from "../scripts/lib/align.mjs";
 
@@ -272,4 +273,114 @@ test("discoverExternalizedSpans accepts imports with trailing inline comments an
   assert.deepEqual(spans[1].imports, ['import meta from "./5et/meta.json" with { type: "json" }; // json attr']);
   assert.deepEqual(spans[1].declaredSymbols, ["meta"]);
   assert.deepEqual(spans[1].suffixedRewrites, [{ from: "meta$1", to: "meta" }]);
+});
+
+test("discoverExternalizedSpans trims common short boundary lines absorbed into alignment gap", () => {
+  const refOfficial = [
+    "// === header anchor boundary-trim unique line ===",
+    "class KeepBefore {",
+    "  static a () {",
+    "globalThis.ExternalMod = {};",
+    "ExternalMod.value = 1;",
+    "ExternalMod.label = 'x';",
+    "}",
+    "class KeepAfter {",
+    "  static tag () {",
+    "    return [",
+    "      `%cMod`,",
+    "      `color: #337ab7; font-weight: bold;`,",
+    "    ];",
+    "  }",
+    "}",
+  ];
+  const refCn = [
+    "// === header anchor boundary-trim unique line ===",
+    "class KeepBefore {",
+    "  static a () {",
+    'import "./5et/external-mod.js";',
+    "class KeepAfter {",
+    "  static tag () {",
+    "    return [",
+    "      `%cMod`,",
+    "      `color: #337ab7; font-weight: bold;`,",
+    "    ];",
+    "  }",
+    "}",
+  ];
+
+  const alignment = alignLines(refOfficial, refCn);
+  const spans = discoverExternalizedSpans(refOfficial, refCn, alignment);
+  assert.equal(spans.length, 1);
+  assert.equal(spans[0].refStart, 3);
+  assert.equal(spans[0].refEnd, 7);
+  assert.deepEqual(spans[0].startAnchors, [
+    "globalThis.ExternalMod = {};",
+    "ExternalMod.value = 1;",
+    "ExternalMod.label = 'x';",
+  ]);
+  assert.deepEqual(spans[0].endAnchors, [
+    "ExternalMod.value = 1;",
+    "ExternalMod.label = 'x';",
+    "}",
+  ]);
+  assert.deepEqual(spans[0].imports, ['import "./5et/external-mod.js";']);
+  assert.deepEqual(spans[0].declaredSymbols, ["ExternalMod"]);
+});
+
+test("extractCjkReplacementBlocks captures bounded unequal-gap CJK replacements and ignores imports or non-CJK", () => {
+  const refOfficial = [
+    "// === header anchor cjk-replace unique line ===",
+    "const welcomeHtml = `<div>",
+    "<p>Thank you for using Plutonium!</p>",
+    "</div>`;",
+    "// === mid anchor cjk-replace unique line ===",
+    "const nonCjkOnly = 1;",
+    "// === end anchor cjk-replace unique line ===",
+  ];
+  const refCn = [
+    "// === header anchor cjk-replace unique line ===",
+    "const welcomeHtml = `<div>",
+    "<p>感谢使用 Plutonium CN!</p>",
+    "<p>更多中文说明。</p>",
+    "</div>`;",
+    "// === mid anchor cjk-replace unique line ===",
+    "const nonCjkOnly = 1;",
+    "const nonCjkExtra = 2;",
+    "// === end anchor cjk-replace unique line ===",
+  ];
+
+  const alignment = alignLines(refOfficial, refCn);
+  const blocks = extractCjkReplacementBlocks(refOfficial, refCn, alignment.gaps);
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].anchorBefore, "const welcomeHtml = `<div>");
+  assert.equal(blocks[0].anchorAfter, "</div>`;");
+  assert.deepEqual(blocks[0].replaceLines, ["<p>Thank you for using Plutonium!</p>"]);
+  assert.deepEqual(blocks[0].lines, [
+    "<p>感谢使用 Plutonium CN!</p>",
+    "<p>更多中文说明。</p>",
+  ]);
+});
+
+test("extractInsertedBlocks detects declarations referenced inside template literal interpolations", () => {
+  const refOfficial = [
+    "// === header anchor template-ref unique line ===",
+    "const rePtLeading = new RegExp(`alpha`).source;",
+    "const midAnchorTemplateRefUnique = 'mid-anchor-template-ref';",
+    "return new RegExp(`(?<chunk>${rePtLeading})`, 'gi');",
+    "// === end anchor template-ref unique line ===",
+  ];
+  const refCn = [
+    "// === header anchor template-ref unique line ===",
+    "const rePtLeading = new RegExp(`alpha`).source;",
+    "const cnRePtLeading = new RegExp(`中文`).source;",
+    "const midAnchorTemplateRefUnique = 'mid-anchor-template-ref';",
+    "return new RegExp(`(?<chunk>(?:${rePtLeading})|(?:${cnRePtLeading}))`, 'gi');",
+    "// === end anchor template-ref unique line ===",
+  ];
+
+  const alignment = alignLines(refOfficial, refCn);
+  const blocks = extractInsertedBlocks(refOfficial, refCn, alignment.gaps);
+  assert.equal(blocks.length, 1);
+  assert.deepEqual(blocks[0].declaredNames, ["cnRePtLeading"]);
+  assert.deepEqual(blocks[0].lines, ["const cnRePtLeading = new RegExp(`中文`).source;"]);
 });

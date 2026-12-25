@@ -706,3 +706,96 @@ test("portOfficial preserves new adjacent lines around a changed-suffix span wit
   assert.ok(out.includes("export function addedAfterMini() {"));
   assert.ok(out.includes("return 'preserve-me-after';"));
 });
+
+test("portOfficial rewrites unbound references to erased destructuring aliases and applies unequal-gap CJK blocks", async (t) => {
+  const root = makeTempDir("pf14-port-alias-cjk-");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const refOfficialDir = path.join(root, "ref-official");
+  const refCnDir = path.join(root, "ref-cn");
+  const officialDir = path.join(root, "new-official");
+  const outDir = path.join(root, "out", "plutonium-cn");
+  const cacheDir = path.join(root, "cache");
+
+  const refOfficialBundle = [
+    "// === alias header anchor unique line ===",
+    "const aliasHeaderUniqueLine = 'alias-header-unique-line';",
+    "const {HandlebarsApplicationMixin: HandlebarsApplicationMixin$n, ApplicationV2: ApplicationV2$n} = foundry.applications.api;",
+    "const aliasBetweenDeclAndClassAnchor = 'alias-between-decl-and-class-anchor';",
+    "class AppTaskRunner extends HandlebarsApplicationMixin$n(ApplicationV2$n) {}",
+    "const aliasMidAnchorUniqueLine = 'alias-mid-anchor-unique-line';",
+    "const welcomeHtml = `<div>",
+    "<p>Thank you for using Plutonium!</p>",
+    "</div>`;",
+    "const aliasTailAnchorUniqueLine = 'alias-tail-anchor-unique-line';",
+    "",
+  ].join("\n");
+
+  const refCnBundle = [
+    "// === alias header anchor unique line ===",
+    "const {ApplicationV2, HandlebarsApplicationMixin} = foundry.applications.api;",
+    "const aliasHeaderUniqueLine = 'alias-header-unique-line';",
+    "",
+    "const aliasBetweenDeclAndClassAnchor = 'alias-between-decl-and-class-anchor';",
+    "// comment shifting gap length so AppTaskRunner is outside equal-gap codeChanges",
+    "class AppTaskRunner extends HandlebarsApplicationMixin(ApplicationV2) {}",
+    "const aliasMidAnchorUniqueLine = 'alias-mid-anchor-unique-line';",
+    "const welcomeHtml = `<div>",
+    "<p>感谢使用 Plutonium CN!</p>",
+    "<p>本地化补充说明。</p>",
+    "</div>`;",
+    "const aliasTailAnchorUniqueLine = 'alias-tail-anchor-unique-line';",
+    "",
+  ].join("\n");
+
+  // New official shifts AppTaskRunner inside an unequal gap AND adds an untouched $9 scope.
+  const newOfficialBundle = [
+    "// === alias header anchor unique line ===",
+    "const aliasHeaderUniqueLine = 'alias-header-unique-line';",
+    "const {HandlebarsApplicationMixin: HandlebarsApplicationMixin$n, ApplicationV2: ApplicationV2$n} = foundry.applications.api;",
+    "const aliasBetweenDeclAndClassAnchor = 'alias-between-decl-and-class-anchor';",
+    "// new comment in official vNext",
+    "class AppTaskRunner extends HandlebarsApplicationMixin$n(ApplicationV2$n) {}",
+    "const aliasMidAnchorUniqueLine = 'alias-mid-anchor-unique-line';",
+    "const welcomeHtml = `<div>",
+    "<p>Thank you for using Plutonium!</p>",
+    "</div>`;",
+    "function keptLocalScope() {",
+    "  const {HandlebarsApplicationMixin: HandlebarsApplicationMixin$9, ApplicationV2: ApplicationV2$9} = foundry.applications.api;",
+    "  return class LocalApp extends HandlebarsApplicationMixin$9(ApplicationV2$9) {};",
+    "}",
+    "const aliasTailAnchorUniqueLine = 'alias-tail-anchor-unique-line';",
+    "",
+  ].join("\n");
+
+  writeFile(path.join(refOfficialDir, "js", "Bundle.js"), refOfficialBundle);
+  writeFile(path.join(refCnDir, "js", "Bundle.js"), refCnBundle);
+  writeFile(path.join(officialDir, "js", "Bundle.js"), newOfficialBundle);
+  writeFile(path.join(refCnDir, "module.json"), JSON.stringify({ id: "plutonium-cn", version: "2.20.6" }));
+  writeFile(path.join(officialDir, "module.json"), JSON.stringify({ id: "plutonium", version: "2.20.7" }));
+
+  const report = await portOfficial({
+    officialDir,
+    refOfficialDir,
+    refCnDir,
+    outDir,
+    cacheDir,
+    regenerateSearchIndex: false,
+  });
+
+  assert.equal(report.cjkBlocksApplied, 1);
+  assert.ok(report.suffixedRewritesApplied >= 2);
+
+  const out = fs.readFileSync(path.join(outDir, "js", "Bundle.js"), "utf8");
+  const ast = parse(out, PARSE_OPTS);
+  assert.equal((ast.errors ?? []).length, 0);
+
+  assert.ok(out.includes("class AppTaskRunner extends HandlebarsApplicationMixin(ApplicationV2) {}"));
+  assert.equal(out.includes("ApplicationV2$n"), false);
+  assert.equal(out.includes("HandlebarsApplicationMixin$n"), false);
+  // Untouched local $9 declaration and usage must stay intact.
+  assert.ok(out.includes("class LocalApp extends HandlebarsApplicationMixin$9(ApplicationV2$9) {}"));
+  // Unequal-gap CJK replacement block applied verbatim.
+  assert.ok(out.includes("<p>感谢使用 Plutonium CN!</p>"));
+  assert.ok(out.includes("<p>本地化补充说明。</p>"));
+});

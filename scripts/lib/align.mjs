@@ -385,6 +385,37 @@ function stripStringsAndComments(line) {
           i += 2;
           continue;
         }
+        if (q === "`" && line[i] === "$" && line[i + 1] === "{") {
+          i += 2;
+          out += " ";
+          let braceDepth = 1;
+          while (i < line.length && braceDepth > 0) {
+            const inner = line[i];
+            if (inner === "{") {
+              braceDepth += 1;
+              out += inner;
+            } else if (inner === "}") {
+              braceDepth -= 1;
+              out += braceDepth > 0 ? inner : " ";
+            } else if (inner === '"' || inner === "'") {
+              const iq = inner;
+              i += 1;
+              while (i < line.length) {
+                if (line[i] === "\\") {
+                  i += 2;
+                  continue;
+                }
+                if (line[i] === iq) break;
+                i += 1;
+              }
+              out += " ";
+            } else {
+              out += inner;
+            }
+            i += 1;
+          }
+          continue;
+        }
         if (line[i] === q) {
           i += 1;
           break;
@@ -607,6 +638,59 @@ export function extractInsertedBlocks(aLines, bLines, gaps) {
       lines: c.lines,
       declaredNames: referencedNames,
       replaceLines: c.replaceLines,
+    });
+  }
+
+  return blocks;
+}
+
+const CJK_CHAR_RE = /[\u4e00-\u9fff]/;
+
+/**
+ * Extracts bounded unequal-length gap replacements where `refCn` replaces
+ * lines in `refOfficial` with Chinese-containing lines (e.g. welcome HTML,
+ * bilingual regexes, or expanded lookup maps).
+ * @param {string[]} aLines
+ * @param {string[]} bLines
+ * @param {Array<{ aStart: number, aEnd: number, bStart: number, bEnd: number, aLen: number, bLen: number }>} gaps
+ * @param {{ maxALen?: number, maxBLen?: number }} [options]
+ * @returns {Array<{ refLine: number, refEndLine: number, anchorBefore: string, anchorAfter: string, replaceLines: string[], lines: string[] }>}
+ */
+export function extractCjkReplacementBlocks(
+  aLines,
+  bLines,
+  gaps,
+  { maxALen = 40, maxBLen = 80 } = {},
+) {
+  const blocks = [];
+
+  for (const g of gaps) {
+    if (g.aLen <= 0 || g.bLen <= 0 || g.aLen === g.bLen) continue;
+    if (g.aLen > maxALen || g.bLen > maxBLen) continue;
+
+    const aSlice = aLines.slice(g.aStart, g.aEnd);
+    const bSlice = bLines.slice(g.bStart, g.bEnd);
+    if (isImportOnlyBlock(bSlice)) continue;
+
+    const { prefix, suffix, aTrim, bTrim } = trimCommonEdges(aSlice, bSlice);
+    if (aTrim.length === 0 || bTrim.length === 0) continue;
+    if (!CJK_CHAR_RE.test(bTrim.join("\n"))) continue;
+    if (
+      aTrim.some((l) => IMPORT_START_RE.test(l.trim())) ||
+      bTrim.some((l) => IMPORT_START_RE.test(l.trim()))
+    ) {
+      continue;
+    }
+
+    const refLine = g.aStart + prefix;
+    const refEndLine = g.aEnd - suffix;
+    blocks.push({
+      refLine,
+      refEndLine,
+      anchorBefore: findNearestNonEmpty(aLines, refLine - 1, -1),
+      anchorAfter: findNearestNonEmpty(aLines, refEndLine, 1),
+      replaceLines: aTrim,
+      lines: bTrim,
     });
   }
 
@@ -884,17 +968,46 @@ export function discoverExternalizedSpans(
 
   for (const g of alignment.gaps) {
     if (g.aLen < 3 || g.bLen === 0) continue;
-    const bSlice = refCnLines.slice(g.bStart, g.bEnd);
+    const rawBSlice = refCnLines.slice(g.bStart, g.bEnd);
     const { imports, importLineIndices } = extractImportStatements(
-      bSlice,
+      rawBSlice,
       g.bStart,
     );
     if (imports.length === 0) continue;
 
-    for (let i = g.aStart; i < g.aEnd; i += 1) refDeletedMask[i] = 1;
+    // Trim common non-import leading/trailing lines absorbed into the gap
+    // (for example lines shorter than alignLines' minKeyLen such as `class Util {`).
+    const importLineSet = new Set(importLineIndices);
+    let aStart = g.aStart;
+    let aEnd = g.aEnd;
+    let bStart = g.bStart;
+    let bEnd = g.bEnd;
+
+    while (
+      aStart < aEnd &&
+      bStart < bEnd &&
+      !importLineSet.has(bStart) &&
+      refOfficialLines[aStart].trim() === refCnLines[bStart].trim()
+    ) {
+      aStart += 1;
+      bStart += 1;
+    }
+    while (
+      aEnd > aStart &&
+      bEnd > bStart &&
+      !importLineSet.has(bEnd - 1) &&
+      refOfficialLines[aEnd - 1].trim() === refCnLines[bEnd - 1].trim()
+    ) {
+      aEnd -= 1;
+      bEnd -= 1;
+    }
+
+    if (aEnd - aStart < 3) continue;
+
+    for (let i = aStart; i < aEnd; i += 1) refDeletedMask[i] = 1;
     for (const idx of importLineIndices) cnImportMask[idx] = 1;
 
-    const aSlice = refOfficialLines.slice(g.aStart, g.aEnd);
+    const aSlice = refOfficialLines.slice(aStart, aEnd);
     const rawDeclared = parseTopLevelSymbols(aSlice);
     const declaredSet = new Set();
     const suffixedPairs = [];
@@ -918,8 +1031,8 @@ export function discoverExternalizedSpans(
 
     const { startAnchors, endAnchors } = pickBoundaryAnchors(aSlice, 3);
     candidateSpans.push({
-      refStart: g.aStart,
-      refEnd: g.aEnd,
+      refStart: aStart,
+      refEnd: aEnd,
       imports,
       startAnchors,
       endAnchors,
