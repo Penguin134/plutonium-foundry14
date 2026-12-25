@@ -207,27 +207,41 @@ function buildProjection(anchors, refLen, newLen) {
   };
 }
 
-function findSequenceStart(lines, anchorLines, lo, hi, preferred) {
+const ESBUILD_SUFFIX_TOKEN_RE = /\b([A-Za-z_][A-Za-z0-9_]*)\$(?:\d+|[a-z])\b/g;
+
+function normalizeEsbuildSuffixes(line) {
+  return line.trim().replace(ESBUILD_SUFFIX_TOKEN_RE, "$1");
+}
+
+function findSequenceStart(
+  lines,
+  anchorLines,
+  lo,
+  hi,
+  preferred,
+  normalize = (s) => s.trim(),
+) {
   if (anchorLines.length === 0) return -1;
   const maxLo = Math.max(0, lo);
   const maxHi = Math.min(lines.length, hi);
+  const normAnchors = anchorLines.map(normalize);
 
-  for (let len = anchorLines.length; len >= 1; len -= 1) {
-    const seq = anchorLines.slice(0, len);
+  for (let len = normAnchors.length; len >= 1; len -= 1) {
+    const seq = normAnchors.slice(0, len);
     let bestIdx = -1;
     let bestDist = Infinity;
 
     for (let i = maxLo; i < maxHi; i += 1) {
-      if (lines[i].trim() !== seq[0]) continue;
+      if (normalize(lines[i]) !== seq[0]) continue;
       let j = i + 1;
       let k = 1;
       while (k < seq.length && j < maxHi) {
-        const trimmed = lines[j].trim();
-        if (trimmed.length === 0) {
+        const normLine = normalize(lines[j]);
+        if (normLine.length === 0) {
           j += 1;
           continue;
         }
-        if (trimmed !== seq[k]) break;
+        if (normLine !== seq[k]) break;
         k += 1;
         j += 1;
       }
@@ -244,27 +258,35 @@ function findSequenceStart(lines, anchorLines, lo, hi, preferred) {
   return -1;
 }
 
-function findSequenceEnd(lines, anchorLines, lo, hi, preferred) {
+function findSequenceEnd(
+  lines,
+  anchorLines,
+  lo,
+  hi,
+  preferred,
+  normalize = (s) => s.trim(),
+) {
   if (anchorLines.length === 0) return -1;
   const maxLo = Math.max(0, lo);
   const maxHi = Math.min(lines.length, hi);
+  const normAnchors = anchorLines.map(normalize);
 
-  for (let len = anchorLines.length; len >= 1; len -= 1) {
-    const seq = anchorLines.slice(anchorLines.length - len);
+  for (let len = normAnchors.length; len >= 1; len -= 1) {
+    const seq = normAnchors.slice(normAnchors.length - len);
     let bestEnd = -1;
     let bestDist = Infinity;
 
     for (let i = maxLo; i < maxHi; i += 1) {
-      if (lines[i].trim() !== seq[seq.length - 1]) continue;
+      if (normalize(lines[i]) !== seq[seq.length - 1]) continue;
       let j = i - 1;
       let k = seq.length - 2;
       while (k >= 0 && j >= maxLo) {
-        const trimmed = lines[j].trim();
-        if (trimmed.length === 0) {
+        const normLine = normalize(lines[j]);
+        if (normLine.length === 0) {
           j -= 1;
           continue;
         }
-        if (trimmed !== seq[k]) break;
+        if (normLine !== seq[k]) break;
         k -= 1;
         j -= 1;
       }
@@ -1170,8 +1192,10 @@ export async function portOfficial({
   let externalizedSpansMatched = 0;
 
   for (const span of activeSpans) {
-    const { refLo, refHi, newLo, newHi, approxStart, approxEnd } =
-      projection.projectRange(span.refStart, span.refEnd);
+    const { newLo, newHi, approxStart } = projection.projectRange(
+      span.refStart,
+      span.refEnd,
+    );
     const pad = 50;
     const searchLo = Math.max(0, newLo - pad);
     const searchHi = Math.min(newOffLines.length, newHi + pad);
@@ -1192,19 +1216,38 @@ export async function portOfficial({
         approxStart,
       );
     }
-    // Fall back to exact abutting LIS anchor when the span's opening line changed (e.g. Foo$1 -> Foo$2).
-    if (startIdx === -1 && refLo === span.refStart - 1 && newHi > newLo) {
-      startIdx = newLo;
+    // Retry with esbuild-suffix-normalized comparison (e.g. class Mini$1 -> class Mini$2)
+    // instead of blindly snapping to bracketing LIS anchors.
+    if (startIdx === -1) {
+      startIdx = findSequenceStart(
+        newOffLines,
+        span.startAnchors,
+        newLo,
+        newHi,
+        approxStart,
+        normalizeEsbuildSuffixes,
+      );
+    }
+    if (startIdx === -1) {
+      startIdx = findSequenceStart(
+        newOffLines,
+        span.startAnchors,
+        searchLo,
+        searchHi,
+        approxStart,
+        normalizeEsbuildSuffixes,
+      );
     }
 
     let endIdx = -1;
     if (startIdx !== -1) {
+      const preferredEnd = startIdx + (span.refEnd - span.refStart);
       endIdx = findSequenceEnd(
         newOffLines,
         span.endAnchors,
         startIdx,
         newHi,
-        approxEnd,
+        preferredEnd,
       );
       if (endIdx === -1) {
         endIdx = findSequenceEnd(
@@ -1212,12 +1255,28 @@ export async function portOfficial({
           span.endAnchors,
           startIdx,
           searchHi,
-          approxEnd,
+          preferredEnd,
         );
       }
-      // Fall back to exact abutting trailing LIS anchor when the closing line changed.
-      if (endIdx === -1 && refHi === span.refEnd && newHi > startIdx) {
-        endIdx = newHi;
+      if (endIdx === -1) {
+        endIdx = findSequenceEnd(
+          newOffLines,
+          span.endAnchors,
+          startIdx,
+          newHi,
+          preferredEnd,
+          normalizeEsbuildSuffixes,
+        );
+      }
+      if (endIdx === -1) {
+        endIdx = findSequenceEnd(
+          newOffLines,
+          span.endAnchors,
+          startIdx,
+          searchHi,
+          preferredEnd,
+          normalizeEsbuildSuffixes,
+        );
       }
     }
 

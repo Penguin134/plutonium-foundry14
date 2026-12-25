@@ -629,3 +629,80 @@ test("portOfficial handles local name collision, false-anchor replacement block,
   assert.ok(out.includes('Hooks.on("Save Changes", () => {});'));
   assert.ok(out.includes('case "Save Changes": return uiLabel;'));
 });
+
+test("portOfficial preserves new adjacent lines around a changed-suffix span without blind LIS swallowing", async (t) => {
+  const root = makeTempDir("pf14-port-round2-");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const refOfficialDir = path.join(root, "ref-official");
+  const refCnDir = path.join(root, "ref-cn");
+  const officialDir = path.join(root, "new-official");
+  const outDir = path.join(root, "out", "plutonium-cn");
+  const cacheDir = path.join(root, "cache");
+
+  const refOfficialBundle = [
+    "// === round2 header anchor unique line ===",
+    "const round2HeaderUniqueLine = 'round2-header-unique-line';",
+    "class Mini$1 {",
+    "  constructor() { this.v = 1; }",
+    "}",
+    "const round2AfterUniqueLine = 'round2-after-unique-line';",
+    "export function callMini() { return new Mini$1(); }",
+    "",
+  ].join("\n");
+
+  const refCnBundle = [
+    "// === round2 header anchor unique line ===",
+    "const round2HeaderUniqueLine = 'round2-header-unique-line';",
+    'import {Mini} from "./5et/mini.js";',
+    "const round2AfterUniqueLine = 'round2-after-unique-line';",
+    "export function callMini() { return new Mini(); }",
+    "",
+  ].join("\n");
+
+  // New official inserts unrelated statements immediately before and after class Mini$2
+  // (including a multi-line function ending with `}` right after Mini$2).
+  const newOfficialBundle = [
+    "// === round2 header anchor unique line ===",
+    "const round2HeaderUniqueLine = 'round2-header-unique-line';",
+    "export const addedBeforeMini = 'preserve-me-before';",
+    "class Mini$2 {",
+    "  constructor() { this.v = 2; }",
+    "}",
+    "export function addedAfterMini() {",
+    "  return 'preserve-me-after';",
+    "}",
+    "const round2AfterUniqueLine = 'round2-after-unique-line';",
+    "export function callMini() { return new Mini$2(); }",
+    "",
+  ].join("\n");
+
+  writeFile(path.join(refOfficialDir, "js", "Bundle.js"), refOfficialBundle);
+  writeFile(path.join(refCnDir, "js", "Bundle.js"), refCnBundle);
+  writeFile(path.join(officialDir, "js", "Bundle.js"), newOfficialBundle);
+  writeFile(path.join(refCnDir, "js", "5et", "mini.js"), "export class Mini {}\n");
+  writeFile(path.join(refCnDir, "module.json"), JSON.stringify({ id: "plutonium-cn", version: "2.20.6" }));
+  writeFile(path.join(officialDir, "module.json"), JSON.stringify({ id: "plutonium", version: "2.20.7" }));
+
+  const report = await portOfficial({
+    officialDir,
+    refOfficialDir,
+    refCnDir,
+    outDir,
+    cacheDir,
+    regenerateSearchIndex: false,
+  });
+
+  assert.equal(report.externalizedSpansTotal, 1);
+  assert.equal(report.externalizedSpansMatched, 1);
+
+  const out = fs.readFileSync(path.join(outDir, "js", "Bundle.js"), "utf8");
+  const ast = parse(out, PARSE_OPTS);
+  assert.equal((ast.errors ?? []).length, 0);
+  assert.ok(out.includes('import {Mini} from "./5et/mini.js";'));
+  assert.ok(out.includes("export function callMini() { return new Mini(); }"));
+  assert.equal(out.includes("Mini$2"), false);
+  assert.ok(out.includes("export const addedBeforeMini = 'preserve-me-before';"));
+  assert.ok(out.includes("export function addedAfterMini() {"));
+  assert.ok(out.includes("return 'preserve-me-after';"));
+});
