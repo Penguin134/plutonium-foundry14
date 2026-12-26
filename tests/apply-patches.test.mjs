@@ -164,7 +164,7 @@ test("applyPatches applies all 5 patches cleanly on community fixture", async (t
   assert.equal(getPatchStatus(report, "render-hull-quote"), "applied");
   assert.equal(getPatchStatus(report, "module-manifest"), "applied");
 
-  // Overlay CSS copied byte-for-byte
+  // Overlay CSS copied byte-for-byte and hides both rollbox-min button and expanded rollbox panel
   const expectedOverlay = fs.readFileSync(
     path.join(OVERLAY_DIR, "css", "patch-rollbox-min.css"),
   );
@@ -172,6 +172,11 @@ test("applyPatches applies all 5 patches cleanly on community fixture", async (t
     path.join(moduleDir, "css", "patch-rollbox-min.css"),
   );
   assert.deepEqual(actualOverlay, expectedOverlay);
+  const overlayCssText = actualOverlay.toString("utf8");
+  assert.match(overlayCssText, /body\s*>\s*button\.rollbox-min/);
+  assert.match(overlayCssText, /body\s*>\s*div\.rollbox/);
+  assert.match(overlayCssText, /display:\s*none\s*!important;/);
+  assert.doesNotMatch(overlayCssText, /@layer\s+\w+\s*\{/);
 
   // Official CSS synced without touching patch-rollbox-min.css
   assert.equal(

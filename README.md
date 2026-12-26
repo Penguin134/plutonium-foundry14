@@ -12,7 +12,7 @@ https://github.com/Penguin134/plutonium-foundry14/releases/latest/download/modul
 
 ## 解决的核心问题
 
-- **右侧 31px 空栏修复**：通过 `overlay/css/patch-rollbox-min.css` 修复未设样式的 `.rollbox-min` 导致界面右侧留白的问题，并自动注册到 `module.json` 的 `styles`。
+- **隐藏 5etools 残留骰子盒（修复右侧 31px 空栏与展开宽面板）**：通过 `overlay/css/patch-rollbox-min.css` 彻底隐藏未设样式的 `body > button.rollbox-min` 与 `body > div.rollbox`，消除左下角残留箭头与右侧留白/错位面板，并自动注册到 `module.json` 的 `styles`。
 - **`js/Bundle.js` 漏导修复**：自动补全 `PILL_STATE__IGNORE`（来自 `./5et/filter/filter-constants.js`）以及 `BrewUtilRegistry`、`ScaleCreatureDamageExpression`、`ScaleCreatureUtils`。
 - **战利品图标常量缺失修复**：当 `js/Bundle.js` 引用 `_IMG` 且未声明时，自动补全 `const _IMG = "icons/containers/chest/chest-worn-oak-tan.webp";`。
 - **`js/5et/render.js` 语法错误修复**：将裸标识符 `getSectionTitle_(船体)` 修复为 `getSectionTitle_("船体")`。
